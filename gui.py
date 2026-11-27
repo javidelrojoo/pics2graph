@@ -985,6 +985,8 @@ class Pics2GraphWidget(QWidget):
         self.btn_el_apply.setToolTip("Connect the graph of the Results tab to these Vin / Vout\n"
                                      "electrodes without tracing the wires again.")
         self.btn_el_apply.clicked.connect(lambda: self.apply_electrodes_to_graph(self.btn_el_apply))
+        self.el_clean = self._clean_checkbox()
+        v.addWidget(self.el_clean)
         v.addWidget(self.btn_el_apply)
         lay.addWidget(box)
         lay.addWidget(self._next_button("electrodes"))
@@ -1382,6 +1384,8 @@ class Pics2GraphWidget(QWidget):
                                        "come back if they were traced without electrodes).")
         self.btn_res_remove.clicked.connect(lambda: self.apply_electrodes_to_graph(
             self.btn_res_remove, remove=True))
+        self.res_clean = self._clean_checkbox()
+        f.addRow(self.res_clean)
         f.addRow(_hbox(self.btn_res_apply, self.btn_res_remove))
         lay.addWidget(box)
 
@@ -1619,6 +1623,15 @@ class Pics2GraphWidget(QWidget):
         self.draw_graph()
         self._say("Graph extracted: check it here and export it. To change the parameters, "
                   "go back to the previous tab and extract it again.")
+
+    def _clean_checkbox(self):
+        """A copy of 'Clean network' (Trace wires tab), kept in sync with it."""
+        box = QCheckBox(self.g_clean.text())
+        box.setToolTip(self.g_clean.toolTip())
+        box.setChecked(self.g_clean.isChecked())
+        box.toggled.connect(self.g_clean.setChecked)
+        self.g_clean.toggled.connect(box.setChecked)
+        return box
 
     def apply_electrodes_to_graph(self, button, remove=False):
         """Add / change / remove the electrodes of the traced graph, without tracing again."""
