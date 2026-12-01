@@ -43,6 +43,7 @@ Examples
 
 import argparse
 import os
+import sys
 
 import cv2
 
@@ -71,9 +72,12 @@ def parse_args():
     p.add_argument("--no-electrodes", action="store_true",
                    help="Do not use electrodes (even if there are defaults).")
     p.add_argument("--output", default=None, help="Path of the output .graphml.")
-    p.add_argument("--graph", choices=("line", "spatial"), default="line",
-                   help="Which graph to save: the line graph (nodes = wires, default) "
-                        "or the spatial graph (nodes = junctions).")
+    p.add_argument("--graph", choices=("line", "spatial", "segments"), default="line",
+                   help="Which graph to save: the line graph (nodes = wires, default), "
+                        "the spatial graph (nodes = junctions) or, with wire tracing, the "
+                        "segment graph (nodes = wire segments; edges of kind 'wire' join "
+                        "consecutive segments of the same wire, 'junction' segments of "
+                        "different wires in contact).")
     p.add_argument("--method", choices=("wires", "skeleton"), default="wires",
                    help="'wires' (default): trace each wire on the grayscale micrograph, "
                         "nodes = whole wires. 'skeleton': original binarize + skeletonize "
@@ -101,11 +105,11 @@ def parse_args():
                         "(default: max(10, 6 x noise)).")
     w.add_argument("--min-contrast", type=float, default=None,
                    help="Contrast below which a wire ends (default: max(5, 3 x noise)).")
-    w.add_argument("--max-gap", type=int, default=2,
+    w.add_argument("--max-gap", type=int, default=1,
                    help="Dim stretches bridged while tracing, in steps of 1.5 px.")
     w.add_argument("--join-distance", type=float, default=None,
                    help="Join pieces of a wire whose ends are this close and aligned "
-                        "(default: 4 x wire width).")
+                        "(default: 3 x wire width).")
     w.add_argument("--contact-distance", type=float, default=None,
                    help="Center lines closer than this are in contact "
                         "(default: 0.8 x wire width).")
@@ -291,7 +295,13 @@ def main():
             min_object_size=args.min_object_size,
             closing_radius=args.closing_radius,
         )
-    SA.save_graph(output, save_line_graph=(args.graph == "line"))
+    if args.graph == "segments":
+        if args.method != "wires":
+            sys.exit("--graph segments needs --method wires (the skeleton does not know "
+                     "which segments belong to the same wire).")
+        SA.save_graph(output, segments=True)
+    else:
+        SA.save_graph(output, save_line_graph=(args.graph == "line"))
     if args.method == "wires" and args.save_wires:
         SA.save_wires(args.save_wires)
         if verbose:

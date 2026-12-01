@@ -45,6 +45,7 @@ Result
 import math
 from collections import OrderedDict
 
+import collections
 import numpy as np
 import cv2
 import networkx as nx
@@ -598,7 +599,10 @@ class WireAnalysis:
         return q, diff, float(rk[j])
 
     def _follow(self, p, phi, low, step, max_turn, max_gap, search, max_steps,
-                window=1, memory=None, recovery=2, pass_length=None):
+                window=1, memory=None, recovery=2, pass_length=None,
+                dark_contrast=None, max_dark=None, max_isotropy=None, max_unresolved=None,
+                side_contrast=0.5, dim_contrast=None, max_dim=None,
+                clump_density=None, max_clump=None):
         """
         Follow a ridge from point ``p`` with heading ``phi`` (radians, direction
         of travel). Returns the list of visited points (excluding ``p``).
@@ -613,6 +617,33 @@ class WireAnalysis:
         When the ridge is lost straight ahead the tracer first tries sharper
         turns (up to ``recovery`` extra multiples of ``max_turn``, for tightly
         bent wires) and then jumps over gaps of up to ``max_gap`` steps.
+
+        Two checks on the image itself stop the tracer where the ridge
+        response is misleading (the elongated filters leak along a wire past
+        its tip, across dark gaps and through clumps of wires):
+
+        * **Dark gap.** A run of at least ``max_dark`` px whose gray level is
+          below ``dark_contrast`` x the wire's own contrast (above the dark
+          background, ``_low_background``): the wire ends there, whatever the
+          ridge response says.
+        * **Another, dimmer wire.** A run of more than ``max_dim`` px below
+          ``dim_contrast`` x the wire's contrast: the tracer has left its wire
+          (which ended) for a dimmer one that continues in the same direction.
+        * **Unresolved clump.** A run of more than ``max_unresolved`` px where
+          the image does not show which way the wire goes, as inside a tangle
+          of wires: there is no dark background on either side of the trace
+          (within 1 to 3 widths, brighter than ``side_contrast`` x the wire's
+          contrast on both sides), or the response across the heading is at
+          least ``max_isotropy`` x the best one (``R_perp / R_max``). A
+          crossing with another wire is much shorter than that and is passed
+          through.
+
+        * **Clump.** A run of more than ``max_clump`` px where more than
+          ``clump_density`` of the disk of radius 3 widths around the trace is
+          covered by wires (brighter than half the wire's contrast): a dense
+          tangle, where which wire continues where cannot be told apart.
+
+        In all cases the run is dropped and the trace ends where it began.
         """
         offs = np.arange(-search, search + 1e-9, 0.25)
         self._offs_penalty = 0.3 * np.abs(offs)
@@ -625,6 +656,60 @@ class WireAnalysis:
         turns = [m * s_ for m in range(1, recovery + 1) for s_ in (1, -1)]
         pass_steps = int(round(pass_length / step)) if pass_length else 0
         run_start = None
+        # image checks (see the docstring)
+        check_dark = bool(dark_contrast) and max_dark
+        check_iso = bool(max_unresolved)
+        if check_dark or check_iso:
+            lowbg, f = self._low_background()
+            lh, lw = lowbg.shape
+            img = self.img
+
+            def contrast(q):
+                xi, yi = int(q[0] + 0.5), int(q[1] + 0.5)      # q >= 0: rounding
+                return float(img[yi, xi]) - float(lowbg[min(int(q[1] / f), lh - 1),
+                                                        min(int(q[0] / f), lw - 1)])
+            cons = [contrast(p)]
+            dark_start, dark_px = None, 0.0
+            dim_start, dim_px = None, 0.0
+        check_clump = bool(clump_density) and bool(max_clump) and (check_dark or check_iso)
+        if check_clump:
+            n_clump = max(1, int(math.ceil(max_clump / step)))
+            clump_start = None
+            r_ = max(1, int(round(3 * self.wire_width)))
+            yy_, xx_ = np.mgrid[-r_:r_ + 1, -r_:r_ + 1]
+            # every other pixel of the disk is enough to measure its coverage
+            in_disk = (xx_ ** 2 + yy_ ** 2 <= r_ * r_) & ((xx_ + yy_) % 2 == 0)
+            cdy, cdx = yy_[in_disk], xx_[in_disk]
+
+            def clumped(q, ref):
+                xi, yi = int(round(q[0])), int(round(q[1]))
+                ys = cdy + yi
+                xs = cdx + xi
+                ok = (ys >= 0) & (ys < H) & (xs >= 0) & (xs < W)
+                thr = float(lowbg[min(int(q[1] / f), lh - 1), min(int(q[0] / f), lw - 1)]) \
+                    + 0.5 * ref
+                return float((img[ys[ok], xs[ok]] > thr).mean()) > clump_density
+        if check_iso:
+            n_iso = max(1, int(math.ceil(max_unresolved / step)))
+            iso_start = None
+            # lateral offsets where the dark background beside a wire is looked for
+            side_d = np.arange(self.wire_width, 3 * self.wire_width + 1e-9, 0.5)
+            n_side = len(side_d)
+            side_d = np.concatenate([side_d, -side_d])
+
+            def unresolved(q, phi, ref):
+                xi, yi = int(round(q[0])), int(round(q[1]))
+                rm = float(self.R_max[yi, xi])
+                if max_isotropy is not None and rm > 0 \
+                        and float(self.R_perp[yi, xi]) >= max_isotropy * rm:
+                    return True
+                thr = float(lowbg[min(int(q[1] / f), lh - 1), min(int(q[0] / f), lw - 1)]) \
+                    + side_contrast * ref
+                xs = np.clip(np.rint(q[0] - math.sin(phi) * side_d), 0, W - 1).astype(np.intp)
+                ys = np.clip(np.rint(q[1] + math.cos(phi) * side_d), 0, H - 1).astype(np.intp)
+                v = img[ys, xs]
+                # bright on both sides: no dark background beside the wire
+                return bool(v[:n_side].min() > thr and v[n_side:].min() > thr)
         for _ in range(max_steps):
             # heading prior: direction of the recent trace (momentum)
             if len(hist) > n_mem // 2 + 1:
@@ -654,6 +739,69 @@ class WireAnalysis:
             if jump > 1:                            # fill the gap linearly
                 for t in range(1, jump):
                     pts.append(p + (q - p) * t / jump)
+                    if check_dark or check_iso:
+                        cons.append(contrast(pts[-1]))
+            if check_dark or check_iso:
+                cons.append(contrast(q))
+                # the wire's own contrast: its brighter part so far, so a
+                # dim stretch does not lower the reference it is judged by
+                if len(cons) < 8 or len(cons) % 8 == 0:
+                    srt = sorted(cons[-80:])
+                    ref = srt[(3 * (len(srt) - 1)) // 4]
+            if check_dark:
+                # gray level every 0.5 px from p to q (and the filled points):
+                # a gap narrower than a step must not be skipped over
+                seg = math.hypot(q[0] - p[0], q[1] - p[1])
+                ns = max(1, int(math.ceil(seg / 0.5)))
+                thr_d = dark_contrast * ref
+                thr_m = dim_contrast * ref if dim_contrast else -np.inf
+                dark, dim = [], []
+                for m_ in range(1, ns + 1):
+                    x_ = p[0] + (q[0] - p[0]) * m_ / ns
+                    y_ = p[1] + (q[1] - p[1]) * m_ / ns
+                    c_ = contrast((x_, y_))
+                    dark.append(c_ < thr_d)
+                    dim.append(c_ < thr_m)
+                k0 = len(pts) - (jump - 1)          # index of the first new point
+                for m_, v in enumerate(dim):
+                    if v:
+                        if dim_start is None:
+                            dim_start = k0 + min(int(m_ * jump / ns), jump - 1)
+                        dim_px += seg / ns
+                    else:
+                        dim_start, dim_px = None, 0.0
+                if dim_start is not None and dim_px > max_dim:
+                    cut = dim_start if run_start is None else min(dim_start, run_start)
+                    return pts[:cut]
+                for m_, v in enumerate(dark):
+                    if v:
+                        if dark_start is None:
+                            # the new point after which the dark run begins
+                            dark_start = k0 + min(int(m_ * jump / ns), jump - 1)
+                        dark_px += seg / ns
+                    else:
+                        dark_start, dark_px = None, 0.0
+                if dark_start is not None and dark_px >= max_dark:
+                    cut = dark_start if run_start is None else min(dark_start, run_start)
+                    return pts[:cut]
+            if check_clump:
+                if clumped(q, ref):
+                    if clump_start is None:
+                        clump_start = len(pts)
+                    if len(pts) + 1 - clump_start > n_clump:
+                        cut = clump_start if run_start is None else min(clump_start, run_start)
+                        return pts[:cut]
+                else:
+                    clump_start = None
+            if check_iso:
+                if unresolved(q, phi_used + diff, ref):
+                    if iso_start is None:
+                        iso_start = len(pts)
+                    if len(pts) + 1 - iso_start > n_iso:
+                        cut = iso_start if run_start is None else min(iso_start, run_start)
+                        return pts[:cut]
+                else:
+                    iso_start = None
             # Running along a wire already traced in this direction: either a
             # shallow-angle crossing (pass through it) or the same wire traced
             # twice (after ``pass_steps`` steps, drop the overlap and stop).
@@ -676,14 +824,31 @@ class WireAnalysis:
         return pts
 
     def trace(self, seed_threshold=None, low_threshold=None, step=1.5, max_turn_deg=4,
-              max_gap=2, search=0.5, window=1, memory=None, recovery=2, smooth=5, pass_length=None,
-              min_length=None, max_length=20000, max_isotropy=0.5, min_continuity=0.6):
+              max_gap=1, search=0.5, window=1, memory=None, recovery=2, smooth=5, pass_length=None,
+              min_length=None, max_length=20000, max_isotropy=0.5, min_continuity=0.6,
+              dark_contrast=0.4, max_dark=None, max_unresolved=None, side_contrast=0.5,
+              dim_contrast=0.65, max_dim=None, clump_density=0.6, max_clump=None):
         """
         Trace every wire. Thresholds are in gray levels of wire contrast;
         by default they adapt to the noise of the image (seed: max(10, 6 noise),
         continuation: max(5, 3 noise)). ``max_turn_deg`` (per step of
         ``step`` px) limits the curvature a wire can have: 4 deg per 1.5 px is
         a radius of ~21 px.
+
+        The tracer stops at a dark gap of ``max_dark`` px (default
+        max(1.5, width / 2)) whose gray level is below ``dark_contrast`` x the
+        wire's contrast, and inside clumps where the image does not resolve
+        the wire (no dark background on either side, i.e. both sides brighter
+        than ``side_contrast`` x the wire's contrast, or
+        ``R_perp / R_max >= max_isotropy``) for more than
+        ``max_unresolved`` px (default 2 x width). ``dark_contrast=0`` or
+        ``max_unresolved=0`` turn these checks off. It also stops where it
+        would go on for more than ``max_dim`` px (default 5 x width) along a
+        wire dimmer than ``dim_contrast`` x its own (``dim_contrast=0``
+        turns this off): a wire that ends on a dimmer one does not continue
+        on it. And it stops after ``max_clump`` px (default 5 x width) in a
+        clump, where more than ``clump_density`` of the area within 3 widths
+        is covered by wires (``clump_density=0`` turns this off).
         """
         if not hasattr(self, "R_max"):
             self.orientation_scores()
@@ -738,7 +903,12 @@ class WireAnalysis:
             phi = self.thetas[k]
             p0 = np.array([x, y], float)
             args = (low, step, max_turn, max_gap, search, max_steps, window, memory, recovery,
-                    pass_length if pass_length is not None else 10 * w)
+                    pass_length if pass_length is not None else 10 * w,
+                    dark_contrast, max_dark if max_dark is not None else max(1.5, 0.5 * w),
+                    max_isotropy,
+                    max_unresolved if max_unresolved is not None else 2 * w, side_contrast,
+                    dim_contrast, max_dim if max_dim is not None else 5 * w,
+                    clump_density, max_clump if max_clump is not None else 5 * w)
             fwd = self._follow(p0, phi, *args)
             bwd = self._follow(p0, phi + np.pi, *args)
             pts = np.array(bwd[::-1] + [p0] + fwd)
@@ -809,17 +979,54 @@ class WireAnalysis:
                 region[on] |= dtype(1 << ((b + db) % K))
 
     # ---------------------------------------------------------------- 3. joining
-    def join(self, max_distance=None, max_angle_deg=20):
+    def join(self, max_distance=None, max_angle_deg=15, dark_contrast=0.4, max_dark=None,
+             min_brightness_ratio=0.6):
         """
         Join pieces of the same wire: two ends closer than ``max_distance``
-        whose directions continue smoothly (each within ``max_angle_deg`` of
-        the line joining them) are merged. Then drops wires shorter than
-        ``min_length``.
+        (default 3 x width) whose directions continue smoothly (each within
+        ``max_angle_deg`` of the line joining them) are merged, unless the
+        image between them shows a dark gap: a run of at least ``max_dark``
+        px (default max(1.5, width / 2)) darker than ``dark_contrast`` x the
+        contrast of the two pieces, or the two pieces differ in brightness
+        (the dimmer one below ``min_brightness_ratio`` x the brighter one).
+        Then drops wires shorter than ``min_length``.
         """
         w = self.wire_width
-        max_distance = max_distance if max_distance is not None else 4 * w
+        max_distance = max_distance if max_distance is not None else 3 * w
+        max_dark = max_dark if max_dark is not None else max(1.5, 0.5 * w)
         cos_max = np.cos(np.deg2rad(max_angle_deg))
         wires = [np.asarray(p, float) for p in self.wires]
+        check_dark = bool(dark_contrast) and max_dark > 0 and len(wires) > 1
+        if check_dark:
+            low, f = self._low_background()
+            lh, lw = low.shape
+            H, W = self.img.shape
+
+            def contrast(q):
+                xs = np.clip(np.rint(q[:, 0]), 0, W - 1).astype(np.intp)
+                ys = np.clip(np.rint(q[:, 1]), 0, H - 1).astype(np.intp)
+                return self.img[ys, xs].astype(np.float32) - low[
+                    np.minimum((ys / f).astype(np.intp), lh - 1),
+                    np.minimum((xs / f).astype(np.intp), lw - 1)]
+
+            def end_ref(p, e):
+                """Contrast of a piece near one end (its brighter part)."""
+                s = resample_polyline(p if e == 1 else p[::-1], 1.0)
+                return float(np.percentile(contrast(s[-max(int(10 * w), 8):]), 75))
+
+            def bridged_dark(pa, pb, ref):
+                """True when the straight bridge pa -> pb crosses a dark gap."""
+                d = float(np.hypot(*(pb - pa)))
+                if d < max_dark:
+                    return False
+                n = int(np.ceil(d / 0.5))
+                q = pa + (pb - pa) * (np.arange(n + 1) / n)[:, None]
+                dark = contrast(q) < dark_contrast * ref
+                run = best = 0
+                for v in dark:
+                    run = run + 1 if v else 0
+                    best = max(best, run)
+                return best * d / n >= max_dark
         changed = True
         while changed:
             changed = False
@@ -845,6 +1052,13 @@ class WireAnalysis:
                 if dist > 1.0:
                     v = v / dist
                     if np.dot(ta, v) < cos_max or np.dot(tb, -v) < cos_max:
+                        continue
+                if check_dark:
+                    ra, rb = end_ref(wires[ia], ea), end_ref(wires[ib], eb)
+                    ref = min(ra, rb)
+                    if ref < min_brightness_ratio * max(ra, rb):
+                        continue                # two wires of different brightness
+                    if ref > 0 and bridged_dark(pa, pb, ref):
                         continue
                 ang = np.arccos(np.clip(np.dot(ta, -tb), -1, 1))
                 cands.append((dist / max_distance + ang / np.deg2rad(max_angle_deg), a, b))
@@ -934,10 +1148,10 @@ class WireAnalysis:
                     bil(low, (q[:, 0] + 0.5) / f - 0.5, (q[:, 1] + 0.5) / f - 0.5))
         return sample
 
-    def split_at_gaps(self, min_contrast=0.35, gap=None):
+    def split_at_gaps(self, min_contrast=0.4, gap=None):
         """
         Cut the wires where the image shows no wire: a stretch of at least
-        ``gap`` px (default max(2, width)) whose gray level is less than
+        ``gap`` px (default max(1.5, width / 2)) whose gray level is less than
         ``min_contrast`` x the wire's own contrast above the local background.
 
         The ridge filters are elongated and the tracer bridges short dim
@@ -947,7 +1161,7 @@ class WireAnalysis:
         dropped. Returns the number of cuts (also ``self.n_split``).
         """
         w = self.wire_width
-        gap = gap if gap is not None else max(2.0, w)
+        gap = gap if gap is not None else max(1.5, 0.5 * w)
         ds = 0.5
         n_gap = max(1, int(round(gap / ds)))
         min_len = getattr(self, "min_length", 0) or 0
@@ -1510,8 +1724,10 @@ class WireAnalysis:
         # position of each contact along its wire; cached, as it does not change
         # when wires are deleted by hand and the graph is rebuilt
         cache = self.__dict__.setdefault("_arc_cache", {})
+        wire_order = {}
         for wire, items in on_wire.items():
-            if len(items) < 2:
+            if not items:
+                wire_order[wire] = []
                 continue
             missing = [t for t in items if (wire, t[0], t[1]) not in cache]
             if missing:
@@ -1520,11 +1736,93 @@ class WireAnalysis:
                 for t, k in zip(missing, np.atleast_1d(idx)):
                     cache[(wire, t[0], t[1])] = int(k)
             order = sorted(items, key=lambda t: cache[(wire, t[0], t[1])])
+            wire_order[wire] = [(cache[(wire, x, y)], node, x, y) for x, y, node in order]
             for (_, _, a), (_, _, b) in zip(order[:-1], order[1:]):
                 if a != b:
                     G.add_edge(a, b, wire=int(wire))
         self.node_coords = np.array(coords, float).reshape(-1, 2)
+        self._wire_order = wire_order
+        self.S = self._segment_graph(tips=not getattr(self, "_drop_dangling", True))
         return G
+
+    def _segment_graph(self, tips=False):
+        """
+        ``self.S``: nodes = wire segments (the piece of a wire between two
+        consecutive contacts), edges = how two segments touch at a contact:
+
+        * ``kind="wire"``: two consecutive segments of the same wire (the wire
+          continues through the contact; only the wire's own resistance).
+        * ``kind="junction"``: segments of two different wires in contact
+          (a wire-wire junction).
+        * ``kind="electrode"``: a segment touching an electrode node.
+
+        Every edge has ``contact``, the id of the contact (junction) it comes
+        from, so the edges born from the same junction share it, plus
+        ``wires`` (the two wire ids) and ``junction_type``: "cross" (two wires
+        crossing: 4 junction + 2 wire edges), "T" (a wire ending on another:
+        2 + 1) or "ends" (two wire ends touching: 1 + 0).
+
+        Unlike the line graph of the skeleton method, where every segment
+        meeting at a junction is joined to every other one and nothing tells
+        a wire going on from a contact with another wire, here each segment
+        knows its wire, so both kinds of edges are told apart.
+
+        With ``tips`` (the graph built without cleaning) the network is not
+        filtered at all: the end pieces of every wire, beyond its first and
+        last contact, are segments too (``contact0``/``contact1`` = "tip"),
+        and a wire without contacts is a single isolated segment. Tips shorter
+        than ``end_tolerance`` are left out: they are only the stub of a wire
+        that ends on another one.
+        """
+        S = nx.Graph()
+        at = {}                                  # contact node -> [(segment, wire)]
+        min_tip = getattr(self, "end_tolerance", 1.5 * self.wire_width)
+        for wire, order in self._wire_order.items():
+            p = resample_polyline(self.wires[wire], 1.0)
+            if tips:
+                start, end = (0, None) + tuple(p[0]), (len(p) - 1, None) + tuple(p[-1])
+                if not order:
+                    order = [start, end]
+                else:
+                    if order[0][0] >= min_tip:
+                        order = [start] + order
+                    if len(p) - 1 - order[-1][0] >= min_tip:
+                        order = order + [end]
+            for (k0, a, xa, ya), (k1, b, xb, yb) in zip(order[:-1], order[1:]):
+                if a == b and a is not None:
+                    continue
+                piece = p[k0:k1 + 1] if k1 > k0 else np.array([(xa, ya), (xb, yb)])
+                c = piece[len(piece) // 2]
+                sid = S.number_of_nodes()
+                S.add_node(sid, wire=int(wire), x=float(c[0]), y=float(c[1]),
+                           length=float(polyline_length(piece)),
+                           contact0="tip" if a is None else str(a),
+                           contact1="tip" if b is None else str(b),
+                           path=";".join(f"{x:.1f},{y:.1f}"
+                                         for x, y in resample_polyline(piece, 3.0)))
+                for node in (a, b):
+                    if node is not None:
+                        at.setdefault(node, []).append((sid, wire))
+        for node, segs in at.items():
+            if isinstance(node, str):            # electrode
+                x, y = self.electrode_pos[node]
+                S.add_node(node, x=float(x), y=float(y))
+                for sid, _ in segs:
+                    S.add_edge(node, sid, kind="electrode", contact=node, x=float(x), y=float(y))
+                continue
+            y, x = self.node_coords[node]
+            # how many segments of each of the two wires meet here: 2 + 2 is a
+            # crossing (4 junction edges), 2 + 1 a wire ending on another (2),
+            # 1 + 1 two wire ends touching (1)
+            per = collections.Counter(w for _, w in segs)
+            ws = sorted(per)
+            jtype = {4: "cross", 3: "T", 2: "ends"}.get(sum(per.values()), "other")
+            for m, (s1, w1) in enumerate(segs):
+                for s2, w2 in segs[m + 1:]:
+                    S.add_edge(s1, s2, kind="wire" if w1 == w2 else "junction",
+                               contact=int(node), junction_type=jtype,
+                               wires=",".join(map(str, ws)), x=float(x), y=float(y))
+        return S
 
 
     # ------------------------------------------- electrodes after the tracing
@@ -1747,12 +2045,21 @@ class WireAnalysis:
         return self
 
     # ---------------------------------------------------------------- export
-    def save_graph(self, path, save_line_graph=True):
+    def save_graph(self, path, save_line_graph=True, segments=False):
         """
-        Export to .graphml: the wire graph ``L`` (default; nodes = wires) or
-        the spatial graph ``G`` (nodes = contacts, with ``x``/``y``).
+        Export to .graphml: the wire graph ``L`` (default; nodes = wires), the
+        spatial graph ``G`` (nodes = contacts, with ``x``/``y``) or, with
+        ``segments``, the segment graph ``S`` (nodes = wire segments, each
+        edge with ``kind`` = "wire", "junction" or "electrode").
         """
-        if save_line_graph:
+        if segments:
+            H = self.S.copy()
+            ps = getattr(self, "pixel_size", None)
+            if ps:
+                for n, d in H.nodes(data=True):
+                    if "length" in d:
+                        d["length_um"] = d["length"] * ps
+        elif save_line_graph:
             H = self.L.copy()
         else:
             H = self.G.copy()
@@ -1787,7 +2094,7 @@ class WireAnalysis:
     # ---------------------------------------------------------------- pipeline
     def complete_analysis(self, electrodes_path=None, clean_network=True, save_graph_path=None,
                           n_orientations=16, seed_threshold=None, low_threshold=None,
-                          max_gap=2, join_distance=None, min_length=None,
+                          max_gap=1, join_distance=None, min_length=None,
                           contact_distance=None, end_tolerance=None, extend_ends=True,
                           split_gaps=True,
                           continuity_length=None, exclude_mask=None, pixel_size=None,

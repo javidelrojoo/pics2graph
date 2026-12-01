@@ -1175,12 +1175,13 @@ class Pics2GraphWidget(QWidget):
         self.g_low.setSpecialValueText("auto")
         self.g_low.setToolTip("Contrast below which a wire ends. Lower it if dim wires are cut\n"
                               "short; auto = max(5, 3 x noise).")
-        self.g_gap = _spin(0, 20, 2)
+        self.g_gap = _spin(0, 20, 1)
         self.g_gap.setToolTip("Dim stretches bridged while following a wire (steps of 1.5 px).")
         self.g_join = _dspin(0, 200, 0, 1, 0)
         self.g_join.setSpecialValueText("auto")
         self.g_join.setToolTip("Join two pieces of a wire when their ends are this close (px) and\n"
-                               "their directions continue smoothly; auto = 4 x wire width.")
+                               "their directions continue smoothly and no dark gap separates them;\n"
+                               "auto = 3 x wire width.")
         self.g_contact = _dspin(0, 50, 0, 0.1, 1)
         self.g_contact.setSpecialValueText("auto")
         self.g_contact.setToolTip("Two wires touch when their center lines come this close (px);\n"
@@ -1391,7 +1392,14 @@ class Pics2GraphWidget(QWidget):
 
         box = QGroupBox("Export")
         f = QFormLayout(box)
-        self.g_save_kind = _combo(["line graph L", "spatial graph G"])
+        self.g_save_kind = _combo(["line graph L", "spatial graph G",
+                                   "segment graph S (wire tracing)"])
+        self.g_save_kind.setToolTip(
+            "L: one node per wire. G: nodes = contacts.\n"
+            "S (wire tracing only): one node per wire segment between two contacts;\n"
+            "each edge has kind = 'wire' (same wire continues), 'junction' (contact\n"
+            "between two wires) or 'electrode'. Without 'Clean network' it also keeps\n"
+            "every wire and the end pieces (tips) beyond the first and last contact.")
         f.addRow("Graph to save", self.g_save_kind)
         btn = QPushButton("Save graph (.graphml)...")
         btn.clicked.connect(self.save_graph)
@@ -1992,14 +2000,22 @@ class Pics2GraphWidget(QWidget):
         if self.SA is None:
             self._say("Extract the graph first.", "warning")
             return
-        line = self.g_save_kind.currentIndex() == 0
+        kind = self.g_save_kind.currentIndex()
+        line = kind == 0
+        if kind == 2 and not self._is_wires():
+            self._say("The segment graph needs wire tracing: the skeleton does not know "
+                      "which segments belong to the same wire.", "warning")
+            return
         default = (os.path.splitext(self.raw_path)[0] + ".graphml") if self.raw_path else "graph.graphml"
         path, _ = QFileDialog.getSaveFileName(self, "Save graph", default, "GraphML (*.graphml)")
         if path:
             if self._is_wires():
                 self.SA.set_pixel_size(self.pixel_size())
-            self.SA.save_graph(path, save_line_graph=line)
-            self._say(f"{'Line' if line else 'Spatial'} graph saved to {path}.")
+            if kind == 2:
+                self.SA.save_graph(path, segments=True)
+            else:
+                self.SA.save_graph(path, save_line_graph=line)
+            self._say(f"{('Line', 'Spatial', 'Segment')[kind]} graph saved to {path}.")
 
     def save_measurements(self):
         if self.SA is None or not self._is_wires():

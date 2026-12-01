@@ -142,9 +142,14 @@ Main options (`python main.py -h` lists them all):
 
 1. **Orientation scores.** The image is filtered with a bank of elongated ridge filters (second derivative of an anisotropic Gaussian) at 16 orientations. For every pixel this gives how strongly a wire runs through it *in each direction*, in gray levels of contrast above the local background (a smooth background gives no response, so uneven illumination does not matter). Where two wires cross, each one keeps responding in its own orientation.
 2. **Tracing.** Starting from the strongest ridge points, each wire is followed in both directions in steps of 1.5 px, re-centered on its ridge, looking only at orientations close to its current heading and with a limited curvature. At a crossing the other wire is in a different orientation, so the tracer goes straight through. Short dim stretches are bridged (`max_gap`), sharper bends are tried when the ridge is lost straight ahead, and a wire already traced in the same direction is not traced again.
+   The ridge response alone would carry a trace too far: the elongated filters leak past a tip, across dark gaps and through tangles. So the tracer also checks the image (gray level above the dark background) as it goes, and stops — dropping the doubtful stretch — at:
+   * a *dark gap* of ≥ max(1.5 px, width / 2) below 40 % of the wire's own contrast (measured every 0.5 px, so a gap narrower than a step is not skipped over);
+   * a *dimmer wire*: more than 5 × width below 65 % of its contrast (the wire ended on a dimmer one that goes on in the same direction);
+   * an *unresolved stretch*: more than 2 × width with no dark background on either side (within 1–3 widths), or with a response across the heading at least half of the best one;
+   * a *clump*: more than 5 × width where over 60 % of the disk of radius 3 widths around the trace is covered by wires. In a tangle the image does not show which wire goes where, and a long wire through it is much less likely than several that end in it.
    Bright structure that is not a wire is ignored. Round spots (dust, particles, blurred dots) respond as much across as along any direction, so they cannot start a wire. Rows of spots can look like a line, but they are not *continuous*: a grayscale opening of the image with straight segments of 5 × width, in every orientation, keeps the contrast of wires and erases spots and rows of spots with darker gaps; seeds and traces must keep at least 60 % of their contrast after it. Last, the empty margins of a stitched mosaic (regions that are exactly 0 and touch the border), whose straight edges would otherwise be traced as wires.
-3. **Joining.** Pieces of the same wire that could not be followed in one go (shallow crossings, bright clumps, dim spots) are joined when their ends are close and their directions continue smoothly.
-4. **Gaps.** A trace is cut wherever the image shows no wire under it: a stretch of at least max(2 px, width) whose gray level is less than 35 % of the wire's own contrast above the dark background (the darkest level within ~5 widths, which stays dark inside bundles). The elongated filters, the bridging of dim stretches and the joining of aligned pieces can otherwise carry a trace from one wire to another across a dark gap. On the synthetic images this raises contact precision to 91–98 % and recall by 1–5 points.
+3. **Joining.** Pieces of the same wire that could not be followed in one go (shallow crossings, dim spots) are joined when their ends are close (3 × width) and their directions continue smoothly (within 15°), unless the image shows a dark gap between them (same rule as the tracer) or one is much dimmer than the other (below 60 %).
+4. **Gaps.** A trace is cut wherever the image shows no wire under it: a stretch of at least max(1.5 px, width / 2) whose gray level is less than 40 % of the wire's own contrast above the dark background (the darkest level within ~5 widths, which stays dark inside bundles). The elongated filters, the bridging of dim stretches and the joining of aligned pieces can otherwise carry a trace from one wire to another across a dark gap. On the synthetic images this raises contact precision to 91–98 % and recall by 1–5 points.
 5. **Ends**, checked against the image itself (gray level above the dark background), not against the ridge response: the elongated filters keep responding a few px past a real tip and across short dark gaps, so the traces tend to overshoot.
    * *Trim*: near each end (up to max(6 px, 3 × width)), the wire is cut where the image goes dark — a run of ≥ 1.5 px below half of the wire's own contrast. Ends near an electrode, an excluded area or a mosaic margin are left alone.
    * *Extend*: the tracer also stops a few px short of a junction, where the other wire distorts the ridge. Each end that does not touch anything is extended straight ahead, up to 3 × width, only while the image stays at least half as bright as the wire (gaps < 1.5 px allowed); if it reaches another wire, the gap is closed.
@@ -160,13 +165,13 @@ Each node of `L` stores the wire's centroid (`x`, `y`), `length` and `width` in 
 | `wire_width` / `--wire-width` | measured on the image | If the estimate printed is clearly off. Too large merges close wires; too small splits wires. |
 | `seed_threshold` / `--seed-contrast` | max(10, 6 × noise) | Raise it if dust or noise is traced as short wires. |
 | `low_threshold` / `--min-contrast` | max(5, 3 × noise) | Lower it if dim wires are cut short; raise it if traces run off the end of wires. |
-| `max_gap` / `--max-gap` | 2 steps (3 px) | Raise it for wires with dim spots. |
-| `join_distance` / `--join-distance` | 4 × width | Raise it if wires stay split at crossings; lower it if different wires get chained. |
+| `max_gap` / `--max-gap` | 1 step (1.5 px) | Raise it for wires with dim spots. |
+| `join_distance` / `--join-distance` | 3 × width | Raise it if wires stay split at crossings; lower it if different wires get chained. |
 | `contact_distance` / `--contact-distance` | 0.8 × width | Distance between center lines counted as contact. |
 | `invert` / `--invert` | off | Wires darker than the background (bright field). |
 | `exclude_mask` / `--exclude` | none | Mask (white = ignore) of areas that are still traced but are not part of the network, such as dust or substrate around it. In the GUI (*Trace wires* tab): *Paint areas to ignore* with a brush, or *Draw rectangles to ignore* (the shapes layer also takes ellipses and polygons). |
 
-Wires must be brighter than the background (optical dark field, SEM), otherwise use `invert`. It also accepts a binary image (it is blurred first), but it is more faithful on the original micrograph, where crossing wires can still be told apart. The orientation scores are computed by tiles and cached, so memory stays at a few bytes per pixel even for very large mosaics; the M4 sample (2767 × 2424 px) takes about 20 s.
+Wires must be brighter than the background (optical dark field, SEM), otherwise use `invert`. It also accepts a binary image (it is blurred first), but it is more faithful on the original micrograph, where crossing wires can still be told apart. The orientation scores are computed by tiles and cached, so memory stays at a few bytes per pixel even for very large mosaics; the M4 sample (2767 × 2424 px) takes about 30 s.
 
 **Measurements.** Each wire node of `L` also has `width` and `truncated` (and `length_um`, `width_um` when the scale is known). `--measurements wires.csv` saves one row per wire (id, degree, length, width, truncated) and the command line prints the medians.
 
@@ -192,6 +197,20 @@ python benchmarks/evaluate.py bench_data/*.png
 ```
 
 Limitations: two wires crossing at a very shallow angle, or lying side by side over a long stretch, can still be swapped or chained into one node; bright clumps of many overlapping wires cannot be resolved at any method's resolution. Check the *Wires* view (or `plot_wires_on_image`) before trusting the numbers.
+
+### Segment graph: same wire vs. junction
+
+Besides `L` (node = whole wire) and `G` (node = contact), wire tracing also builds `S` (`WA.S`, `--graph segments`, or *segment graph S* in *Results › Export*): **a node is a segment of wire between two consecutive contacts**, as in the skeleton's line graph, but every edge says how the two segments touch, in its `kind` attribute:
+
+* `wire`: two consecutive segments of the **same wire** (the wire goes on through the contact).
+* `junction`: segments of **two different wires** in contact.
+* `electrode`: a segment touching an electrode node (`Vin_k` / `Vout_k`).
+
+**Edges born from the same junction share its id in `contact`**; each edge also has `wires` (the two wires of that junction) and `junction_type`: `cross` (two wires crossing: 4 `junction` + 2 `wire` edges), `T` (a wire ending on another: 2 + 1) or `ends` (two wire ends touching: 1 + 0).
+
+Each node carries `wire` (its node id in `L`), `length` (px; `length_um` with the scale), `x`/`y`, `contact0`/`contact1` and `path`; each edge also carries the position `x`/`y` of its junction. At a crossing of wires A and B the four segments form the same clique as in the skeleton's line graph, but only A1–A2 and B1–B2 are `wire` edges; the other four are `junctions`. Contracting the `wire` edges gives back `L` exactly, so a simulation can give the two kinds different conductances (wire resistance vs. memristive junction). The skeleton method cannot build `S`: it does not know which segments belong to the same wire.
+
+With the cleaning (default) `S` holds only the wires kept in `L` and only the pieces between two contacts, like the pruned line graph of the skeleton. Without it (`--no-clean`, or *Clean network* unchecked) nothing is filtered: every traced wire is in `S`, including the end pieces beyond its first and last contact (`contact0`/`contact1` = `"tip"`, degree-1 nodes joined to the rest of their wire by a `wire` edge) and wires with no contact at all (one isolated segment). Only tips shorter than the end tolerance (≈ 1.5 wire widths) are left out, as they are just the stub of a wire ending on another one.
 
 ## Binarization and cleaning parameters
 
@@ -394,9 +413,9 @@ SA.save_graph("output.graphml", save_line_graph=True)
 * **`load_electrodes(path1, path2)`**: Vin and Vout masks (paths or arrays); no wire is traced inside them.
 * **`load_exclusion(mask)`**: areas to ignore (path or array, nonzero = ignore).
 * **`orientation_scores(n_orientations=16, sigma_across=None, sigma_along=None, tile_size=256, max_cache_mb=1024)`**: sets up the ridge responses per orientation (computed by tiles on demand) and the best response per pixel (`R_max`, `R_arg`).
-* **`trace(seed_threshold=None, low_threshold=None, step=1.5, max_turn_deg=4, max_gap=2, ...)`**: follows every wire; `raw_wires` holds the traced pieces.
-* **`join(max_distance=None, max_angle_deg=20)`**: joins pieces of the same wire; result in `wires`.
-* **`split_at_gaps(min_contrast=0.35, gap=None)`**: cuts the wires where the trace crosses a dark gap (`n_split`).
+* **`trace(seed_threshold=None, low_threshold=None, step=1.5, max_turn_deg=4, max_gap=1, ..., dark_contrast=0.4, max_dark=None, max_unresolved=None, side_contrast=0.5, dim_contrast=0.65, max_dim=None, clump_density=0.6, max_clump=None)`**: follows every wire; `raw_wires` holds the traced pieces. The last parameters are the image checks that stop a trace (see *Tracing*); `dark_contrast=0`, `max_unresolved=0`, `dim_contrast=0` or `clump_density=0` turn each one off, and raising `clump_density` or `max_clump` lets traces run on through tangles.
+* **`join(max_distance=None, max_angle_deg=15, dark_contrast=0.4, max_dark=None, min_brightness_ratio=0.6)`**: joins pieces of the same wire, not across a dark gap nor between wires of different brightness; result in `wires`.
+* **`split_at_gaps(min_contrast=0.4, gap=None)`**: cuts the wires where the trace crosses a dark gap (`n_split`).
 * **`extend_ends(max_extension=None, min_contrast=0.5, max_trim=None, gap=1.5)`**: trims the ends that overshoot the visible tip of the wire and closes the small gap between a wire's end and the wire it runs into (`n_trimmed`, `n_extended`).
 * **`find_contacts(contact_distance=None, end_tolerance=None)`**: `contacts` (i, j, x, y) and `electrode_contacts`.
 * **`measure_wires(step=2.0, pixel_size=None)`**: `measurements`, one dict per wire with `length`, `width`, `truncated`; `measurement_table(path)` writes them as CSV and `measurement_summary()` gives medians and quartiles. `set_pixel_size(um_per_px)` sets or changes the scale afterwards.
