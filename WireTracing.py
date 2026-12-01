@@ -328,6 +328,10 @@ class WireAnalysis:
         image when None.
     """
 
+    # ``short_wires``: continuity length and shortest wire, in wire widths
+    SHORT_CONTINUITY = 3.0
+    SHORT_MIN_LENGTH = 2.5
+
     def __init__(self, img_path=None, img=None, wire_width=None, invert=False):
         if img_path is None and img is None:
             raise ValueError("Pass img_path or img.")
@@ -2269,11 +2273,20 @@ class WireAnalysis:
                           contact_distance=None, end_tolerance=None, extend_ends=True,
                           split_gaps=True,
                           continuity_length=None, exclude_mask=None, pixel_size=None,
+                          short_wires=False,
                           keep_scores=False, verbose=False, progress=None):
         """
         Run the whole pipeline. Returns ``self.L``. ``progress``, if given, is
         called as ``progress(stage, fraction, detail)`` while it runs
         (fraction of the whole analysis, 0 to 1), a few times per second.
+
+        ``short_wires=True`` is for samples of short rods (a few widths long)
+        or of beaded wires (rows of bright beads with dimmer gaps): it shortens
+        the continuity check to ``SHORT_CONTINUITY`` x width and the shortest
+        wire kept to ``SHORT_MIN_LENGTH`` x width, unless ``continuity_length``
+        or ``min_length`` are given. With the defaults (5 and 4 widths) a rod
+        shorter than ~5 widths is erased by the line opening, and on a beaded
+        wire the opening keeps only the level of the gaps, so neither is traced.
         """
         import time
         t0 = time.time()
@@ -2284,6 +2297,14 @@ class WireAnalysis:
 
         if progress is not None:
             self.progress = progress
+        if short_wires:
+            w = self.wire_width
+            if continuity_length is None:
+                continuity_length = self.SHORT_CONTINUITY * w
+            if min_length is None:
+                min_length = self.SHORT_MIN_LENGTH * w
+            log(f"Short or beaded wires: continuity over {continuity_length:.1f} px, "
+                f"wires from {min_length:.1f} px.")
 
         if electrodes_path:
             self.load_electrodes(*electrodes_path)

@@ -105,6 +105,10 @@ def parse_args():
                         "(default: max(10, 6 x noise)).")
     w.add_argument("--min-contrast", type=float, default=None,
                    help="Contrast below which a wire ends (default: max(5, 3 x noise)).")
+    w.add_argument("--short-wires", action="store_true",
+                   help="Sample of short rods or beaded wires (rows of bright dots): "
+                        "also trace wires from 2.5 widths long and judge continuity "
+                        "over 3 widths instead of 5.")
     w.add_argument("--max-gap", type=int, default=1,
                    help="Dim stretches bridged while tracing, in steps of 1.5 px.")
     w.add_argument("--join-distance", type=float, default=None,
@@ -274,6 +278,7 @@ def main():
             seed_threshold=args.seed_contrast,
             low_threshold=args.min_contrast,
             max_gap=args.max_gap,
+            short_wires=args.short_wires,
             join_distance=args.join_distance,
             contact_distance=args.contact_distance,
             exclude_mask=args.exclude,

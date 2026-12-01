@@ -1187,6 +1187,13 @@ class Pics2GraphWidget(QWidget):
         self.g_contact.setToolTip("Two wires touch when their center lines come this close (px);\n"
                                   "auto = 0.8 x wire width.")
         self.g_invert = QCheckBox("Wires darker than background (bright field)")
+        self.g_short = QCheckBox("Short or beaded wires")
+        self.g_short.setToolTip(
+            "For samples of short rods (a few widths long) or of beaded wires (rows of\n"
+            "bright dots with dimmer gaps), which are otherwise taken for dust and not traced.\n"
+            "Traces wires from 2.5 widths long and judges continuity over 3 widths\n"
+            "instead of 5. It also traces some more dust: leave it off when the\n"
+            "wires are long and continuous.")
         wf.addRow("Wire width (px)", self.g_width)
         wf.addRow("Start contrast", self.g_seed)
         wf.addRow("End contrast", self.g_low)
@@ -1194,6 +1201,7 @@ class Pics2GraphWidget(QWidget):
         wf.addRow("Join distance (px)", self.g_join)
         wf.addRow("Contact distance (px)", self.g_contact)
         wf.addRow(self.g_invert)
+        wf.addRow(self.g_short)
         lay.addWidget(box)
 
         box = QGroupBox("Areas to ignore (optional)")
@@ -1593,6 +1601,7 @@ class Pics2GraphWidget(QWidget):
         width, seed, low = auto(self.g_width), auto(self.g_seed), auto(self.g_low)
         join, contact = auto(self.g_join), auto(self.g_contact)
         gap, invert, clean = self.g_gap.value(), self.g_invert.isChecked(), self.g_clean.isChecked()
+        short = self.g_short.isChecked()
         exclude = self.exclusion_mask()
         raw_path = self.raw_path
         pixel_size = self.pixel_size()
@@ -1608,6 +1617,7 @@ class Pics2GraphWidget(QWidget):
             WA.original_img_path = raw_path
             WA.complete_analysis(electrodes_path=masks, clean_network=clean, progress=progress,
                                  seed_threshold=seed, low_threshold=low, max_gap=gap,
+                                 short_wires=short,
                                  join_distance=join, contact_distance=contact,
                                  exclude_mask=exclude, pixel_size=pixel_size)
             return WA
