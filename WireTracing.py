@@ -55,6 +55,11 @@ from scipy.spatial import cKDTree
 # Reuse the loaders and the scikit-image compatibility helpers
 from SkeletonAnalysis import _as_gray_uint8, _load_mask, remove_small_objects
 
+try:            # compiled step loop of the tracer (optional, much faster)
+    import _trace_numba
+except ImportError:
+    _trace_numba = None
+
 
 # -----------------------------------------------------------------------------
 # Filters
@@ -645,6 +650,11 @@ class WireAnalysis:
 
         In all cases the run is dropped and the trace ends where it began.
         """
+        if self._use_numba():
+            return self._follow_numba(p, phi, low, step, max_turn, max_gap, search, max_steps,
+                                      window, memory, recovery, pass_length, dark_contrast,
+                                      max_dark, max_isotropy, max_unresolved, side_contrast,
+                                      dim_contrast, max_dim, clump_density, max_clump)
         offs = np.arange(-search, search + 1e-9, 0.25)
         self._offs_penalty = 0.3 * np.abs(offs)
         H, W = self.img.shape
@@ -823,6 +833,73 @@ class WireAnalysis:
                 hist = hist[-2:]
         return pts
 
+    def _use_numba(self):
+        """The compiled tracer is used when numba is installed, ``use_numba``
+        is on and the scores of the whole image are kept as a single tile."""
+        if _trace_numba is None or not getattr(self, "use_numba", True):
+            return False
+        H, W = self.img.shape
+        return self._tile >= max(H, W)
+
+    def _follow_numba(self, p, phi, low, step, max_turn, max_gap, search, max_steps,
+                      window, memory, recovery, pass_length, dark_contrast, max_dark,
+                      max_isotropy, max_unresolved, side_contrast, dim_contrast, max_dim,
+                      clump_density, max_clump):
+        """``_follow`` run by the numba-compiled loop (same result, faster)."""
+        key = (step, search, memory, pass_length, dark_contrast, max_dark, max_unresolved,
+               clump_density, max_clump)
+        cached = getattr(self, "_nb_setup", None)
+        if cached is None or cached[0] != key:
+            # constants of the loop, the same for every call of a trace()
+            w = self.wire_width
+            offs = np.arange(-search, search + 1e-9, 0.25)
+            penalty = 0.3 * np.abs(offs)
+            memory = memory or 6 * w
+            n_mem = max(1, int(round(memory / step)))
+            pass_steps = int(round(pass_length / step)) if pass_length else 0
+            check_dark = bool(dark_contrast) and bool(max_dark)
+            check_iso = bool(max_unresolved)
+            check_clump = bool(clump_density) and bool(max_clump) and (check_dark or check_iso)
+            if check_dark or check_iso:
+                lowbg, f = self._low_background()
+            else:
+                lowbg, f = np.zeros((1, 1), np.float32), 1
+            if check_clump:
+                n_clump = max(1, int(math.ceil(max_clump / step)))
+                r_ = max(1, int(round(3 * w)))
+                yy_, xx_ = np.mgrid[-r_:r_ + 1, -r_:r_ + 1]
+                in_disk = (xx_ ** 2 + yy_ ** 2 <= r_ * r_) & ((xx_ + yy_) % 2 == 0)
+                cdy = yy_[in_disk].astype(np.int64)
+                cdx = xx_[in_disk].astype(np.int64)
+            else:
+                n_clump, cdy, cdx = 0, np.zeros(0, np.int64), np.zeros(0, np.int64)
+            if check_iso:
+                n_iso = max(1, int(math.ceil(max_unresolved / step)))
+                side_d = np.arange(w, 3 * w + 1e-9, 0.5)
+                n_side = len(side_d)
+                side_d = np.concatenate([side_d, -side_d])
+            else:
+                n_iso, n_side, side_d = 0, 0, np.zeros(0)
+            cached = (key, offs, penalty, n_mem, pass_steps, check_dark, check_iso, check_clump,
+                      lowbg, f, n_clump, cdy, cdx, n_iso, side_d, n_side)
+            self._nb_setup = cached
+        (_, offs, penalty, n_mem, pass_steps, check_dark, check_iso, check_clump,
+         lowbg, f, n_clump, cdy, cdx, n_iso, side_d, n_side) = cached
+        self._offs_penalty = penalty
+        R = self._get_tile(0, 0).view(np.uint16)
+        pts = _trace_numba.follow(
+            R, _trace_numba.F16, self.R_max.view(np.uint16), self.R_perp.view(np.uint16),
+            self.img, lowbg, int(f), self.occupancy, int(self.n_orientations),
+            float(p[0]), float(p[1]), float(phi), float(low), float(step), float(max_turn),
+            int(max_gap), int(max_steps), int(window), int(n_mem), int(recovery),
+            int(pass_steps), offs, penalty, check_dark, check_iso, check_clump,
+            float(dark_contrast or 0.0), float(max_dark or 0.0), float(dim_contrast or 0.0),
+            float(max_dim) if max_dim is not None else np.inf,
+            max_isotropy is not None, float(max_isotropy or 0.0), int(n_iso),
+            float(side_contrast), side_d, int(n_side), int(n_clump), cdy, cdx,
+            float(clump_density or 0.0))
+        return list(pts)
+
     def trace(self, seed_threshold=None, low_threshold=None, step=1.5, max_turn_deg=4,
               max_gap=1, search=0.5, window=1, memory=None, recovery=2, smooth=5, pass_length=None,
               min_length=None, max_length=20000, max_isotropy=0.5, min_continuity=0.6,
@@ -861,6 +938,7 @@ class WireAnalysis:
         H, W = self.img.shape
         # one bit per orientation layer: "a wire already runs here, this way"
         self.occupancy = np.zeros((H, W), np.uint16 if K <= 16 else np.uint32)
+        self._nb_setup = None           # constants of the compiled tracer
         occ_r = max(1, int(round(0.6 * w)))
 
         # seeds: local maxima of the best response above the seed threshold
@@ -2087,7 +2165,7 @@ class WireAnalysis:
         """Drop the cached orientation scores and the occupancy map."""
         if hasattr(self, "_cache"):
             self._cache.clear()
-        for a in ("occupancy", "_cont", "_bg", "_lowbg"):
+        for a in ("occupancy", "_cont", "_bg", "_lowbg", "_nb_setup"):
             if hasattr(self, a):
                 delattr(self, a)
 

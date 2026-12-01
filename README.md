@@ -25,6 +25,7 @@ tiles ──(stitching, Fiji)──► raw image
 | `stitching.py` | Stitches overlapping tiles into one mosaic by running Fiji's *Grid/Collection stitching* plugin headless. |
 | `preprocessing.py` | Adaptive binarization of the photomicrograph. |
 | `WireTracing.py` | Graph of whole wires traced on the grayscale micrograph (default method). |
+| `_trace_numba.py` | Numba-compiled step loop of the wire tracer: same traces as the Python loop, ~10x faster. Used automatically when numba is installed. |
 | `SkeletonAnalysis.py` | Morphological cleaning, skeletonization, graph extraction and pruning, line graph and export (skeleton method). |
 | `scalebar.py` | Image scale (µm/px): from a picture with the microscope's scale bar or from a calibrated TIFF. |
 | `visualization.py` | Plots the graph (or the line graph) overlaid on the image. |
@@ -38,6 +39,8 @@ tiles ──(stitching, Fiji)──► raw image
 ```bash
 pip install -r requirements.txt
 ```
+
+`numba` makes wire tracing about 10 times faster (the first run takes a few extra seconds to compile it; the result is cached). Without it the tracer runs in plain Python and gives exactly the same wires. Set `WireAnalysis.use_numba = False` to force the Python loop.
 
 Stitching additionally needs a local [Fiji](https://fiji.sc) installation (the Stitching plugin is included by default). It is found automatically in common locations (e.g. `C:/fiji-*/Fiji.app`, `~/Fiji.app`, `/Applications/Fiji.app`); otherwise pass `--fiji path/to/Fiji.app` or set the `FIJI_PATH` environment variable once:
 

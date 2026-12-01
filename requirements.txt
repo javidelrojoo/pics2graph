@@ -1,5 +1,6 @@
 opencv-python-headless   # OpenCV without GUI; avoids Qt conflicts with napari
 numpy
+numba          # compiled wire tracer (~10x faster tracing); optional, falls back to Python
 scipy
 scikit-image   # >=0.26 uses max_size; older versions are also supported
 skan
