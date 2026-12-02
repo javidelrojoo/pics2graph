@@ -26,6 +26,7 @@ tiles ──(stitching, Fiji)──► raw image
 | `preprocessing.py` | Adaptive binarization of the photomicrograph. |
 | `WireTracing.py` | Graph of whole wires traced on the grayscale micrograph (default method). |
 | `_trace_numba.py` | Numba-compiled step loop of the wire tracer: same traces as the Python loop, ~10x faster. Used automatically when numba is installed. |
+| `_wire_workers.py` | Work done wire by wire (gap cutting, end trimming, visible lengths, graph segments), in a light module so the worker processes start quickly. |
 | `SkeletonAnalysis.py` | Morphological cleaning, skeletonization, graph extraction and pruning, line graph and export (skeleton method). |
 | `scalebar.py` | Image scale (µm/px): from a picture with the microscope's scale bar or from a calibrated TIFF. |
 | `visualization.py` | Plots the graph (or the line graph) overlaid on the image. |
@@ -41,6 +42,8 @@ pip install -r requirements.txt
 ```
 
 `numba` makes wire tracing about 10 times faster (the first run takes a few extra seconds to compile it; the result is cached). Without it the tracer runs in plain Python and gives exactly the same wires. Set `WireAnalysis.use_numba = False` to force the Python loop.
+
+On large images (at least `WireAnalysis.parallel_min_wires` wires, 10000 by default) the work done wire by wire after tracing runs in parallel worker processes, up to 8 (`WireAnalysis.n_jobs`; `n_jobs = 1` keeps everything in one process). The result is the same either way. Tracing itself stays in one process, as each traced wire blocks the starting points of the next ones.
 
 Stitching additionally needs a local [Fiji](https://fiji.sc) installation (the Stitching plugin is included by default). It is found automatically in common locations (e.g. `C:/fiji-*/Fiji.app`, `~/Fiji.app`, `/Applications/Fiji.app`); otherwise pass `--fiji path/to/Fiji.app` or set the `FIJI_PATH` environment variable once:
 

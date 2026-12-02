@@ -46,6 +46,8 @@ import math
 from collections import OrderedDict
 
 import collections
+import itertools
+import os
 import numpy as np
 import cv2
 import networkx as nx
@@ -55,6 +57,10 @@ from scipy.spatial import cKDTree
 # Reuse the loaders and the scikit-image compatibility helpers
 from SkeletonAnalysis import (_as_gray_uint8, _load_mask, remove_small_objects,
                               keep_electrode_paths)
+
+from _wire_workers import (resample_polyline, polyline_length, _path_string,
+                           _without_main_module, _worker_init, _worker_run, _ctx_sample,
+                           _ctx_sample_list, _visible_length_of, _CHUNK_FUNCS)
 
 try:            # compiled step loop of the tracer (optional, much faster)
     import _trace_numba
@@ -225,45 +231,6 @@ def empty_margin_mask(img, grow=5, min_area=2000):
 # -----------------------------------------------------------------------------
 # Geometry helpers
 # -----------------------------------------------------------------------------
-def resample_polyline(pts, step=1.0):
-    """Points along the polyline every ``step`` px (first and last included)."""
-    pts = np.asarray(pts, float)
-    n = len(pts)
-    if n < 2:
-        return pts.copy()
-    d = np.empty(n)
-    d[0] = 0.0
-    np.cumsum(np.hypot(pts[1:, 0] - pts[:-1, 0], pts[1:, 1] - pts[:-1, 1]), out=d[1:])
-    if d[-1] == 0:
-        return pts[:1].copy()
-    a = np.arange(0, d[-1], step)
-    s = np.empty(len(a) + 1)
-    s[:-1] = a
-    s[-1] = d[-1]
-    out = np.empty((len(s), 2))
-    out[:, 0] = np.interp(s, d, pts[:, 0])
-    out[:, 1] = np.interp(s, d, pts[:, 1])
-    return out
-
-
-def _bilinear(a, x, y):
-    """Bilinear sample of the 2-D array ``a`` at float positions (clipped)."""
-    hh, ww = a.shape
-    x = np.clip(x, 0, max(ww - 1.001, 0))
-    y = np.clip(y, 0, max(hh - 1.001, 0))
-    xi = np.minimum(x.astype(int), max(ww - 2, 0))
-    yi = np.minimum(y.astype(int), max(hh - 2, 0))
-    fx, fy = x - xi, y - yi
-    xj, yj = np.minimum(xi + 1, ww - 1), np.minimum(yi + 1, hh - 1)
-    return ((a[yi, xi] * (1 - fx) + a[yi, xj] * fx) * (1 - fy)
-            + (a[yj, xi] * (1 - fx) + a[yj, xj] * fx) * fy)
-
-
-def _path_string(pts):
-    """"x,y;x,y;..." with one decimal (the ``path`` attribute of the graphs)."""
-    return ";".join(f"{x:.1f},{y:.1f}" for x, y in np.asarray(pts).tolist())
-
-
 def smooth_polyline(pts, window=5):
     """Moving average of the points (ends kept fixed), removes tracing jitter."""
     pts = np.asarray(pts, float)
@@ -275,11 +242,6 @@ def smooth_polyline(pts, window=5):
     out = np.c_[np.convolve(ext[:, 0], k, "valid"), np.convolve(ext[:, 1], k, "valid")]
     out[0], out[-1] = pts[0], pts[-1]
     return out
-
-
-def polyline_length(pts):
-    pts = np.asarray(pts, float)
-    return float(np.hypot(*np.diff(pts, axis=0).T).sum()) if len(pts) > 1 else 0.0
 
 
 def _end_tangent(pts, end, span=6.0):
@@ -1294,24 +1256,85 @@ class WireAnalysis:
                     bil(low, (q[:, 0] + 0.5) / f - 0.5, (q[:, 1] + 0.5) / f - 0.5))
         return sample
 
+    # ------------------------------------------------------ worker processes
+    n_jobs = None               # processes for the work done wire by wire (None: CPUs, <= 8)
+    parallel_min_wires = 10000  # fewer wires than this: everything in this process
+
+    def _ctx(self):
+        low, f = self._low_background()
+        return {"img": self.img, "low": low, "f": f}
+
+    def _n_workers(self):
+        n = self.n_jobs if self.n_jobs is not None else min(os.cpu_count() or 1, 8)
+        return max(1, int(n))
+
+    def _map_chunks(self, name, items, params, n_items=None):
+        """
+        ``_CHUNK_FUNCS[name](ctx, chunk, params)`` over chunks of ``items``;
+        returns the concatenated results, in order. With many wires the
+        chunks go to a pool of worker processes (kept until ``close_pool``),
+        otherwise (or if the pool fails) they run here: same result.
+        """
+        items = list(items)
+        n_items = len(items) if n_items is None else n_items
+        n = self._n_workers()
+        pool = None
+        if n > 1 and n_items >= self.parallel_min_wires and len(items) > 1:
+            pool = self._get_pool(n)
+        if pool is not None:
+            size = max(1, -(-len(items) // (4 * n)))
+            tasks = [(name, items[k:k + size], params) for k in range(0, len(items), size)]
+            try:
+                with _without_main_module():     # the workers start on submit
+                    results = pool.map(_worker_run, tasks)
+                out = list(itertools.chain.from_iterable(results))
+                if not self.__dict__.get("_pool_session"):
+                    self.close_pool()          # outside complete_analysis: do not linger
+                return out
+            except Exception as exc:              # e.g. a worker could not start
+                print(f"pics2graph: worker processes failed ({exc!r}); "
+                      "continuing in a single process.")
+                self.close_pool()
+                self.n_jobs = 1
+        return _CHUNK_FUNCS[name](self._ctx(), items, params)
+
+    def _get_pool(self, n):
+        pool = self.__dict__.get("_pool")
+        if pool is not None and self.__dict__.get("_pool_key") == (id(self.img), n):
+            return pool
+        self.close_pool()
+        try:
+            import multiprocessing as mp
+            from concurrent.futures import ProcessPoolExecutor
+            ctx = self._ctx()
+            # "spawn" also on Linux: safe when called from a GUI thread
+            pool = ProcessPoolExecutor(n, mp_context=mp.get_context("spawn"),
+                                       initializer=_worker_init,
+                                       initargs=(ctx["img"], ctx["low"], ctx["f"]))
+        except Exception as exc:
+            print(f"pics2graph: cannot start worker processes ({exc!r}).")
+            return None
+        self._pool, self._pool_key = pool, (id(self.img), n)
+        return pool
+
+    def close_pool(self):
+        """Stop the worker processes (they are started again when needed)."""
+        pool = self.__dict__.pop("_pool", None)
+        self.__dict__.pop("_pool_key", None)
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
     def _sample_image(self, q):
         """
         ``(gray, background)`` at the float positions ``q`` (N x 2), sampled
         like ``_contrast_sampler`` but on the whole image, so the points of
         all the wires are sampled in one call.
         """
-        q = np.atleast_2d(q)
-        low, f = self._low_background()
-        return (_bilinear(self.img, q[:, 0], q[:, 1]),
-                _bilinear(low, (q[:, 0] + 0.5) / f - 0.5, (q[:, 1] + 0.5) / f - 0.5))
+        return _ctx_sample(self._ctx(), q)
 
     def _sample_wires(self, samples):
         """``_sample_image`` of a list of point arrays: list of (gray, bg)."""
-        if not samples:
-            return []
-        g, bg = self._sample_image(np.vstack(samples))
-        cut = np.cumsum([len(s) for s in samples])[:-1]
-        return list(zip(np.split(g, cut), np.split(bg, cut)))
+        return _ctx_sample_list(self._ctx(), samples)
 
     def split_at_gaps(self, min_contrast=0.4, gap=None):
         """
@@ -1331,38 +1354,15 @@ class WireAnalysis:
         n_gap = max(1, int(round(gap / ds)))
         min_len = getattr(self, "min_length", 0) or 0
         out, cuts = [], 0
-        n_w = len(self.wires)
         wires = [np.asarray(p, float) for p in self.wires]
-        res = [resample_polyline(p, ds) for p in wires]
-        checked = [len(s) >= 2 * n_gap + 4 for s in res]
-        sampled = iter(self._sample_wires([s for s, c in zip(res, checked) if c]))
-        for i, p in enumerate(wires):
-            if i % 500 == 0:
-                self._report("Closing gaps at wire ends", 0.0, f"checking wire {i} of {n_w}")
-            s = res[i]
-            if not checked[i]:
+        self._report("Closing gaps at wire ends", 0.0, f"checking {len(wires)} wires")
+        for p, (pieces, interior) in zip(wires, self._map_chunks(
+                "split", wires, (ds, n_gap, min_len, min_contrast))):
+            if pieces is None:
                 out.append(p)
-                continue
-            g, bg = next(sampled)
-            ref = float(np.median(g - bg))
-            if not ref > 0:
-                out.append(p)
-                continue
-            dark = (g - bg) < min_contrast * ref
-            d = np.diff(np.r_[0, dark.astype(np.int8), 0])
-            starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
-            keep = np.ones(len(s), bool)
-            for a, e in zip(starts, ends):
-                if e - a >= n_gap:
-                    keep[a:e] = False
-            if keep.all():
-                out.append(p)
-                continue
-            d = np.diff(np.r_[0, keep.astype(np.int8), 0])
-            pieces = [s[a:e] for a, e in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1))]
-            interior = sum(1 for a, e in zip(starts, ends) if e - a >= n_gap and a > 0 and e < len(s))
-            cuts += interior
-            out.extend(q for q in pieces if len(q) >= 2 and polyline_length(q) >= min_len)
+            else:
+                cuts += interior
+                out.extend(pieces)
         self.wires = out
         self.n_split = cuts
         self._wires_changed()
@@ -1418,41 +1418,14 @@ class WireAnalysis:
         n_w = len(self.wires)
         wires, refs = [], []
         src = [np.asarray(p, float) for p in self.wires]
-        res = [resample_polyline(p, ds) for p in src]
-        sampled = self._sample_wires(res)
-        for i, p in enumerate(src):
-            if i % 500 == 0:
-                self._report("Closing gaps at wire ends", 0.5 * i / n_w,
-                             f"trimming, wire {i} of {n_w}")
-            s = res[i]
-            g, bg = sampled[i]
-            ref = float(np.median(g - bg))
-            m = min(int(max_trim / ds), len(s) // 3)
-            # dark background level near each end
-            bends = (float(np.median(bg[:m + 1])), float(np.median(bg[len(s) - 1 - m:])))
+        self._report("Closing gaps at wire ends", 0.0, f"trimming {n_w} wires")
+        trimmed = self._map_chunks("trim", src, (ds, n_gap, max_trim, min_contrast))
+        for p, (ref, bends, s0, s1, ns, (ca, cb), s) in zip(src, trimmed):
             refs.append((ref, bends))
-            if not ref > 0 or len(s) < 4 * n_gap:
-                wires.append(p)
-                continue
-            a, b = 0, len(s) - 1
-            for e in (0, 1):
-                if protected(s[0] if e == 0 else s[-1]):
-                    continue
-                # samples from the inside of the wire towards the tip
-                idx = np.arange(m, -1, -1) if e == 0 else np.arange(len(s) - 1 - m, len(s))
-                d = (g[idx] - bends[e]) < min_contrast * ref
-                run = 0
-                for k, v in enumerate(d):
-                    run = run + 1 if v else 0
-                    if run >= n_gap:
-                        cut = idx[k - run + 1]      # first dark sample of the run
-                        if e == 0:
-                            a = cut + 1
-                        else:
-                            b = cut - 1
-                        break
-            if a > 0 or b < len(s) - 1:
-                self.n_trimmed += (a > 0) + (b < len(s) - 1)
+            a = ca if ca is not None and not protected(s0) else 0
+            b = cb if cb is not None and not protected(s1) else ns - 1
+            if a > 0 or b < ns - 1:
+                self.n_trimmed += (a > 0) + (b < ns - 1)
                 wires.append(s[a:b + 1])
             else:
                 wires.append(p)
@@ -1460,43 +1433,85 @@ class WireAnalysis:
         if len(wires) < 2:
             return 0
 
-        # 2. extend
+        # 2. extend (all the ends at once, one step ahead at a time; the same
+        # walk as one end after the other)
+        self._report("Closing gaps at wire ends", 0.5, f"extending {n_w} wires")
         samples = [resample_polyline(p, 1.0) for p in wires]
         P = np.vstack(samples)
         O = np.concatenate([np.full(len(s), i) for i, s in enumerate(samples)])
         tree = cKDTree(P)
         steps = np.arange(ds, max_ext + 1e-9, ds)
+
+        def touches(points, owners):
+            """Is another wire within ``reach`` of each point?"""
+            near = tree.query_ball_point(points, reach)
+            lens = np.fromiter(map(len, near), np.intp, len(near))
+            idx = np.fromiter(itertools.chain.from_iterable(near), np.intp, int(lens.sum()))
+            q = np.repeat(np.arange(len(near)), lens)
+            other = O[idx] != np.repeat(owners, lens)
+            return np.bincount(q[other], minlength=len(near)) > 0
+
+        def walk(ends):
+            """For ends (wire, end, point, tangent, thr): the point reached
+            on another wire, or None."""
+            m = len(ends)
+            hits = [None] * m
+            if not m:
+                return hits
+            own = np.array([i for i, _, _, _, _ in ends])
+            Q = np.stack([end + steps[:, None] * t for _, _, end, t, _ in ends])
+            thr = np.array([th for _, _, _, _, th in ends])
+            ok = (Q[..., 0] >= 0) & (Q[..., 0] <= W - 1) & (Q[..., 1] >= 0) & (Q[..., 1] <= H - 1)
+            c = self._sample_image(Q.reshape(-1, 2))[0].reshape(m, len(steps))
+            run = np.zeros(m, int)
+            active = np.ones(m, bool)
+            for k in range(len(steps)):
+                active &= ok[:, k]
+                run = np.where(c[:, k] < thr, run + 1, 0)
+                active &= run < n_gap
+                sel = np.flatnonzero(active)
+                if not len(sel):
+                    break
+                t_ = touches(Q[sel, k], own[sel])
+                for j in sel[t_]:
+                    hits[j] = Q[j, k]
+                active[sel[t_]] = False
+            return hits
+
+        cand = [i for i in range(len(wires)) if refs[i][0] > 0]
+        E = np.array([wires[i][0] if e == 0 else wires[i][-1] for i in cand for e in (0, 1)]) \
+            if cand else np.zeros((0, 2))
+        touching = touches(E, np.repeat(cand, 2)) if cand else np.zeros(0, bool)
+        ends = []
+        for n_, i in enumerate(cand):
+            ref, bends = refs[i]
+            for e in (0, 1):
+                if not touching[2 * n_ + e]:
+                    p = wires[i]
+                    ends.append((i, e, p[0] if e == 0 else p[-1], _end_tangent(p, e),
+                                 bends[e] + min_contrast * ref))
+        hits = dict(((i, e), h) for (i, e, _, _, _), h in zip(ends, walk(ends)))
+        # an end 1 walked from a wire already extended at its end 0: its
+        # tangent may change on a very short wire, so it is walked again
+        redo = [k for k, (i, e, _, _, _) in enumerate(ends)
+                if e == 1 and hits.get((i, 0)) is not None]
+        if redo:
+            again = []
+            for k in redo:
+                i, e, end, _, th = ends[k]
+                p = np.vstack([hits[(i, 0)], wires[i]])
+                again.append((i, 1, end, _end_tangent(p, 1), th))
+            for (i, e, _, _, _), h in zip(again, walk(again)):
+                hits[(i, e)] = h
         new_wires, flags = [], []
         for i, p in enumerate(wires):
-            if i % 500 == 0:
-                self._report("Closing gaps at wire ends", 0.5 + 0.5 * i / n_w,
-                             f"extending, wire {i} of {n_w}")
             ext = [False, False]
-            ref, bends = refs[i]
-            if ref > 0:
-                for e in (0, 1):
-                    thr = bends[e] + min_contrast * ref
-                    end = p[0] if e == 0 else p[-1]
-                    if any(O[j] != i for j in tree.query_ball_point(end, reach)):
-                        continue        # already touching another wire
-                    t = _end_tangent(p, e)
-                    Q = end + steps[:, None] * t
-                    ok = (Q[:, 0] >= 0) & (Q[:, 0] <= W - 1) & (Q[:, 1] >= 0) & (Q[:, 1] <= H - 1)
-                    n_ok = len(Q) if ok.all() else int(np.argmin(ok))
-                    c = self._sample_image(Q[:n_ok])[0] if n_ok else np.zeros(0)
-                    near = tree.query_ball_point(Q[:n_ok], reach) if n_ok else []
-                    hit, run = None, 0
-                    for k in range(n_ok):
-                        run = run + 1 if c[k] < thr else 0
-                        if run >= n_gap:
-                            break
-                        if any(O[j] != i for j in near[k]):
-                            hit = Q[k]
-                            break
-                    if hit is not None:
-                        p = np.vstack([hit, p]) if e == 0 else np.vstack([p, hit])
-                        ext[e] = True
-                        self.n_extended += 1
+            for e in (0, 1):
+                hit = hits.get((i, e))
+                if hit is not None:
+                    p = np.vstack([hit, p]) if e == 0 else np.vstack([p, hit])
+                    ext[e] = True
+                    self.n_extended += 1
             new_wires.append(p)
             flags.append(tuple(ext))
         self.wires = new_wires
@@ -1670,6 +1685,11 @@ class WireAnalysis:
                 widths[sl][good] = (xr - xl)[good]
         self.measurements = []
         bounds = np.cumsum([0] + [len(s_) for s_ in samples])
+        exts = getattr(self, "_extended_ends", None) or []
+        self._report("Measuring wires", 0.5, f"visible length of {len(self.wires)} wires")
+        lengths = self._map_chunks(
+            "visible", [(p, exts[i] if i < len(exts) else (False, False))
+                        for i, p in enumerate(self.wires)], w)
         for i, p in enumerate(self.wires):
             p = np.asarray(p)
             wv = widths[bounds[i]:bounds[i + 1]]
@@ -1681,7 +1701,7 @@ class WireAnalysis:
                     trunc = True
                 elif blocked[min(int(round(y)), H - 1), min(int(round(x)), W - 1)]:
                     trunc = True
-            length = self._visible_length(p, i, img)
+            length = lengths[i]
             m = dict(length=length, width=float(np.median(wv)) if len(wv) >= 3 else float("nan"),
                      truncated=trunc)
             if pixel_size:
@@ -1715,7 +1735,7 @@ class WireAnalysis:
                     if k in m and not np.isnan(m[k]):
                         d[k] = float(m[k])
 
-    def _visible_length(self, p, i, img):
+    def _visible_length(self, p, i, img=None):
         """
         Length of the wire as seen in the image: without the bridges added by
         ``extend_ends`` and with each end cut where the brightness along the
@@ -1724,35 +1744,7 @@ class WireAnalysis:
         """
         ext = self._extended_ends[i] if getattr(self, "_extended_ends", None) and \
             i < len(self._extended_ends) else (False, False)
-        p = np.asarray(p, float)
-        if ext[0] and len(p) > 2:
-            p = p[1:]
-        if ext[1] and len(p) > 2:
-            p = p[:-1]
-        s = resample_polyline(p, 0.5)
-        if len(s) < 5:
-            return polyline_length(p)
-        H, W = img.shape
-        xi = np.clip(np.round(s[:, 0]).astype(int), 0, W - 1)
-        yi = np.clip(np.round(s[:, 1]).astype(int), 0, H - 1)
-        r = int(round(1.5 * self.wire_width)) + 1
-        y0, y1 = max(yi.min() - r, 0), min(yi.max() + r + 1, H)
-        x0, x1 = max(xi.min() - r, 0), min(xi.max() + r + 1, W)
-        sub = self.img[y0:y1, x0:x1]
-        bg = cv2.morphologyEx(sub, cv2.MORPH_OPEN,
-                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2))
-        c = img[yi, xi] - bg[yi - y0, xi - x0].astype(np.float32)
-        half = 0.5 * np.median(c)
-        if not half > 0:
-            return polyline_length(p)
-        on = np.flatnonzero(c >= half)
-        if len(on) < 2:
-            return polyline_length(p)
-        a, b = on[0], on[-1]
-        # unless the end was bridged on purpose, cut where the tip fades
-        a = 0 if ext[0] else a
-        b = len(s) - 1 if ext[1] else b
-        return polyline_length(s[a:b + 1])
+        return _visible_length_of(self.img, self.wire_width, p, ext)
 
     def measurement_table(self, path, only_graph=True):
         """Write the measurements as CSV (one row per wire; node id = ``wire``)."""
@@ -1970,6 +1962,9 @@ class WireAnalysis:
         at = {}                                  # contact node -> [(segment, wire)]
         min_tip = getattr(self, "end_tolerance", 1.5 * self.wire_width)
         seg_paths = self.__dict__.setdefault("_seg_path_cache", {})
+        # 1. the segments of every wire: (k0, a, xa, ya) -> (k1, b, xb, yb)
+        plan = []
+        missing = []                             # (wire, [specs]) not in the cache
         for wire, order in self._wire_order.items():
             p = self._dense(self.wires[wire])
             if tips:
@@ -1981,18 +1976,30 @@ class WireAnalysis:
                         order = [start] + order
                     if len(p) - 1 - order[-1][0] >= min_tip:
                         order = order + [end]
-            for (k0, a, xa, ya), (k1, b, xb, yb) in zip(order[:-1], order[1:]):
-                if a == b and a is not None:
-                    continue
+            segs = [(k0, a, xa, ya, k1, b, xb, yb)
+                    for (k0, a, xa, ya), (k1, b, xb, yb) in zip(order[:-1], order[1:])
+                    if not (a == b and a is not None)]
+            plan.append((wire, p, segs))
+            # the piece depends only on these: cached across rebuilds
+            new = [(k0, k1, xa, ya, xb, yb) for k0, a, xa, ya, k1, b, xb, yb in segs
+                   if (wire, k0, k1, xa, ya, xb, yb) not in seg_paths]
+            if new:
+                missing.append((wire, new))
+        # 2. length and path of the new segments (worker processes if many)
+        if missing:
+            self._report("Building the graph", 0.5,
+                         f"{sum(len(s) for _, s in missing)} wire segments")
+            done = self._map_chunks("segments", [(self.wires[w_], s) for w_, s in missing], None)
+            for (w_, specs), res in zip(missing, done):
+                for spec, val in zip(specs, res):
+                    seg_paths[(w_,) + spec] = val
+        # 3. the graph
+        for wire, p, segs in plan:
+            for k0, a, xa, ya, k1, b, xb, yb in segs:
                 piece = p[k0:k1 + 1] if k1 > k0 else np.array([(xa, ya), (xb, yb)])
                 c = piece[len(piece) // 2]
                 sid = S.number_of_nodes()
-                # the piece depends only on these: cached across rebuilds
-                key = (wire, k0, k1, xa, ya, xb, yb)
-                if key not in seg_paths:
-                    seg_paths[key] = (float(polyline_length(piece)),
-                                      _path_string(resample_polyline(piece, 3.0)))
-                length, path = seg_paths[key]
+                length, path = seg_paths[(wire, k0, k1, xa, ya, xb, yb)]
                 S.add_node(sid, wire=int(wire), x=float(c[0]), y=float(c[1]),
                            length=length,
                            contact0="tip" if a is None else str(a),
@@ -2283,6 +2290,7 @@ class WireAnalysis:
 
     def free_memory(self):
         """Drop the cached orientation scores and the occupancy map."""
+        self.close_pool()
         if hasattr(self, "_cache"):
             self._cache.clear()
         for a in ("occupancy", "_cont", "_bg", "_lowbg", "_nb_setup"):
@@ -2298,6 +2306,36 @@ class WireAnalysis:
                           continuity_length=None, exclude_mask=None, pixel_size=None,
                           short_wires=False,
                           keep_scores=False, verbose=False, progress=None):
+        """
+        Run the whole pipeline. Returns ``self.L``. See ``_run_analysis``;
+        the worker processes (``n_jobs``) are kept for all its steps and
+        stopped at the end.
+        """
+        self._pool_session = True
+        try:
+            return self._run_analysis(electrodes_path=electrodes_path, clean_network=clean_network,
+                                      save_graph_path=save_graph_path,
+                                      n_orientations=n_orientations, seed_threshold=seed_threshold,
+                                      low_threshold=low_threshold, max_gap=max_gap,
+                                      join_distance=join_distance, min_length=min_length,
+                                      contact_distance=contact_distance,
+                                      end_tolerance=end_tolerance, extend_ends=extend_ends,
+                                      split_gaps=split_gaps, continuity_length=continuity_length,
+                                      exclude_mask=exclude_mask, pixel_size=pixel_size,
+                                      short_wires=short_wires, keep_scores=keep_scores,
+                                      verbose=verbose, progress=progress)
+        finally:
+            self._pool_session = False
+            self.close_pool()
+
+    def _run_analysis(self, electrodes_path=None, clean_network=False, save_graph_path=None,
+                      n_orientations=16, seed_threshold=None, low_threshold=None,
+                      max_gap=1, join_distance=None, min_length=None,
+                      contact_distance=None, end_tolerance=None, extend_ends=True,
+                      split_gaps=True,
+                      continuity_length=None, exclude_mask=None, pixel_size=None,
+                      short_wires=False,
+                      keep_scores=False, verbose=False, progress=None):
         """
         Run the whole pipeline. Returns ``self.L``. ``progress``, if given, is
         called as ``progress(stage, fraction, detail)`` while it runs
