@@ -128,6 +128,46 @@ def _hms(seconds):
     return f"{s} s"
 
 
+RECENT_WINDOW = 60.0        # s of the current stage used for its recent pace
+
+
+def _stage_end(stage):
+    """Overall fraction at which a WireAnalysis stage ends (1.0 if unknown)."""
+    wt = sys.modules.get("WireTracing")
+    stages = getattr(getattr(wt, "WireAnalysis", None), "STAGES", None) or []
+    end = 0.0
+    for name, w in stages:
+        end += w
+        if name == stage:
+            return min(end, 1.0)
+    return 1.0
+
+
+def _time_left(frac, elapsed, stage, recent, now):
+    """
+    Seconds left of a job at overall fraction ``frac`` after ``elapsed`` s,
+    or None while there is too little to go on. The rest of the current
+    stage goes at its pace over the last minute (``recent`` = [(time,
+    fraction)] of this stage), which follows a stage that speeds up or slows
+    down; the later stages at the average pace of the whole job so far.
+    """
+    if frac <= 0.05 or elapsed <= 0:
+        return None
+    avg_rate = frac / elapsed
+    end = max(_stage_end(stage), frac)
+    rate = avg_rate
+    if len(recent) >= 2:
+        (t0, f0), (t1, f1) = recent[0], recent[-1]
+        if t1 - t0 >= 10.0 and f1 > f0:
+            # bounded, so a pause in the reports does not blow up the estimate
+            rate = min(max((f1 - f0) / (t1 - t0), avg_rate / 3), 3 * avg_rate)
+    # the reported time of the last update is a bit old: count that too
+    left = (end - frac) / rate + (1.0 - end) / avg_rate
+    if recent:
+        left -= min(now - recent[-1][0], left)
+    return max(left, 0.0)
+
+
 VIN, VOUT = 1, 2            # label values in the electrodes layer
 
 # Binarization presets: (block size, C, intensity threshold, opening radius,
@@ -326,12 +366,12 @@ class Pics2GraphWidget(QWidget):
         st = self._progress_state
         if not st or "frac" not in st:
             return
-        import time
         frac, stage, detail = st["frac"], st["stage"], st["detail"]
-        el = time.time() - st["t0"]
+        now = time.time()
+        el = now - st["t0"]
         txt = f"{stage}: {detail}" if detail else stage
-        if frac > 0.05:
-            left = el * (1 - frac) / frac
+        left = _time_left(frac, el, stage, list(st["recent"]), now)
+        if left is not None:
             txt += f"  ({_hms(el)}, about {_hms(left)} left)"
         else:
             txt += f"  ({_hms(el)})"
@@ -343,12 +383,21 @@ class Pics2GraphWidget(QWidget):
         """
         A thread-safe progress(stage, fraction, detail) for a background job:
         it only stores the latest values, and a timer shows them in the GUI.
+        It also keeps the (time, fraction) of the last minute of the current
+        stage, to estimate the time left from its recent pace.
         """
-        import time
-        state = {"t0": time.time()}
+        from collections import deque
+        state = {"t0": time.time(), "recent": deque()}
         self._progress_state = state
 
         def cb(stage, frac, detail=""):
+            now = time.time()
+            recent = state["recent"]
+            if stage != state.get("stage"):
+                recent.clear()
+            recent.append((now, frac))
+            while len(recent) > 2 and now - recent[0][0] > RECENT_WINDOW:
+                recent.popleft()
             state.update(stage=stage, frac=frac, detail=detail)
         return cb
 

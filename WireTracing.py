@@ -1002,14 +1002,33 @@ class WireAnalysis:
         wires = []
         n_seeds = len(order)
         self._report("Tracing wires", 0.0, f"{n_seeds} starting points", force=True)
+        # Progress: the time goes into following wires, not into the seeds that
+        # fall on a wire already traced (skipped at once). So the work done is
+        # the number of traces, and the work left is the remaining seeds times
+        # the share of them traced over the last ~20000 seeds.
+        from collections import deque
+        n_traced, last_frac = 0, 0.0
+        recent = deque([(0, 0)])
         for n_done, idx in enumerate(order):
-            if n_done % 200 == 0:
-                self._report("Tracing wires", n_done / max(n_seeds, 1),
+            if n_done % 200 == 0 and self.progress is not None:
+                recent.append((n_done, n_traced))
+                while len(recent) > 2 and n_done - recent[1][0] >= 20000:
+                    recent.popleft()
+                n0, k0 = recent[0]
+                if n_done - n0 >= 1000:
+                    hit = (n_traced - k0) / (n_done - n0)
+                    left = hit * (n_seeds - n_done)
+                    frac = n_traced / (n_traced + left) if n_traced + left > 0 else 1.0
+                else:
+                    frac = n_done / max(n_seeds, 1)
+                last_frac = max(last_frac, frac)        # never go backwards
+                self._report("Tracing wires", last_frac,
                              f"{len(wires)} wires so far, starting point {n_done} of {n_seeds}")
             y, x = ys[idx], xs[idx]
             k = int(self.R_arg[y, x])
             if self._occupied(k, x, y):
                 continue
+            n_traced += 1
             phi = self.thetas[k]
             p0 = np.array([x, y], float)
             args = (low, step, max_turn, max_gap, search, max_steps, window, memory, recovery,
