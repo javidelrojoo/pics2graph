@@ -1633,37 +1633,41 @@ class WireAnalysis:
             valid = idx < len(D)
             others = valid & (DO[np.minimum(idx, len(D) - 1)] != owner[:, None])
             alone = ~others.any(axis=1)
-            # profiles across the wire
+            # profiles across the wire, by chunks of samples (the arrays
+            # are samples x profile points: GBs at once on a large mosaic)
             half = int(np.ceil(3 * w + 3))
             t = np.arange(-half, half + 1e-9, 0.25)
-            N = np.c_[-T[:, 1], T[:, 0]]
-            X = P[:, 0:1] + t[None] * N[:, 0:1]
-            Y = P[:, 1:2] + t[None] * N[:, 1:2]
-            prof = map_coordinates(img, [Y.ravel(), X.ravel()], order=1,
-                                   mode="nearest").reshape(X.shape)
-            c0 = len(t) // 2
-            k = max(1, int(round(0.5 / 0.25)))          # peak within +-0.5 px
-            win = prof[:, c0 - k:c0 + k + 1]
-            ip = c0 - k + win.argmax(1)
-            peak = prof[np.arange(len(prof)), ip]
-            nb = max(4, len(t) // 8)
-            bl = np.sort(prof[:, :nb * 2], axis=1)[:, :nb].mean(1)
-            br = np.sort(prof[:, -nb * 2:], axis=1)[:, :nb].mean(1)
-            hl, hr = (peak + bl) / 2, (peak + br) / 2
-            cols = np.arange(len(t))[None]
-            below_l = (prof < hl[:, None]) & (cols < ip[:, None])
-            below_r = (prof < hr[:, None]) & (cols > ip[:, None])
-            okl, okr = below_l.any(1), below_r.any(1)
-            jl = np.where(okl, len(t) - 1 - below_l[:, ::-1].argmax(1), 0)
-            jr = np.where(okr, below_r.argmax(1), 0)
-            rows = np.arange(len(prof))
-            pl0, pl1 = prof[rows, jl], prof[rows, np.minimum(jl + 1, len(t) - 1)]
-            pr0, pr1 = prof[rows, np.maximum(jr - 1, 0)], prof[rows, jr]
-            xl = t[jl] + (hl - pl0) / np.where(pl1 != pl0, pl1 - pl0, 1) * 0.25
-            xr = t[np.maximum(jr - 1, 0)] + (pr0 - hr) / np.where(pr0 != pr1, pr0 - pr1, 1) * 0.25
-            contrast = peak - np.maximum(bl, br)
-            good = alone & okl & okr & (contrast >= max(5.0, self.low_threshold if hasattr(self, "low_threshold") else 5.0))
-            widths[good] = (xr - xl)[good]
+            chunk = max(1, 2 ** 22 // len(t))
+            for c0_ in range(0, len(P), chunk):
+                sl = slice(c0_, c0_ + chunk)
+                N = np.c_[-T[sl, 1], T[sl, 0]]
+                X = P[sl, 0:1] + t[None] * N[:, 0:1]
+                Y = P[sl, 1:2] + t[None] * N[:, 1:2]
+                prof = map_coordinates(img, [Y.ravel(), X.ravel()], order=1,
+                                       mode="nearest").reshape(X.shape)
+                c0 = len(t) // 2
+                k = max(1, int(round(0.5 / 0.25)))          # peak within +-0.5 px
+                win = prof[:, c0 - k:c0 + k + 1]
+                ip = c0 - k + win.argmax(1)
+                peak = prof[np.arange(len(prof)), ip]
+                nb = max(4, len(t) // 8)
+                bl = np.sort(prof[:, :nb * 2], axis=1)[:, :nb].mean(1)
+                br = np.sort(prof[:, -nb * 2:], axis=1)[:, :nb].mean(1)
+                hl, hr = (peak + bl) / 2, (peak + br) / 2
+                cols = np.arange(len(t))[None]
+                below_l = (prof < hl[:, None]) & (cols < ip[:, None])
+                below_r = (prof < hr[:, None]) & (cols > ip[:, None])
+                okl, okr = below_l.any(1), below_r.any(1)
+                jl = np.where(okl, len(t) - 1 - below_l[:, ::-1].argmax(1), 0)
+                jr = np.where(okr, below_r.argmax(1), 0)
+                rows = np.arange(len(prof))
+                pl0, pl1 = prof[rows, jl], prof[rows, np.minimum(jl + 1, len(t) - 1)]
+                pr0, pr1 = prof[rows, np.maximum(jr - 1, 0)], prof[rows, jr]
+                xl = t[jl] + (hl - pl0) / np.where(pl1 != pl0, pl1 - pl0, 1) * 0.25
+                xr = t[np.maximum(jr - 1, 0)] + (pr0 - hr) / np.where(pr0 != pr1, pr0 - pr1, 1) * 0.25
+                contrast = peak - np.maximum(bl, br)
+                good = alone[sl] & okl & okr & (contrast >= max(5.0, self.low_threshold if hasattr(self, "low_threshold") else 5.0))
+                widths[sl][good] = (xr - xl)[good]
         self.measurements = []
         bounds = np.cumsum([0] + [len(s_) for s_ in samples])
         for i, p in enumerate(self.wires):
