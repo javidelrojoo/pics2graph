@@ -1277,10 +1277,12 @@ class Pics2GraphWidget(QWidget):
         """Options and button shared by both methods; shown in the tab of the chosen one."""
         box = QGroupBox("Extract the graph")
         f = QFormLayout(box)
-        self.g_clean = QCheckBox("Clean network (drop dangling wires / segments)")
-        self.g_clean.setChecked(True)
-        self.g_clean.setToolTip("Wire tracing: repeatedly remove wires with fewer than two contacts.\n"
-                                "Skeleton: prune degree-1 nodes and collapse degree-2 nodes.")
+        self.g_clean = QCheckBox("Clean network (keep only the Vin-Vout paths)")
+        self.g_clean.setChecked(False)
+        self.g_clean.setToolTip("With electrodes: keep only the wires (segments) that lie on some path\n"
+                                "from Vin to Vout. Dead ends, also those starting at an electrode,\n"
+                                "and anything not connected to both electrodes are removed.\n"
+                                "Does nothing without electrodes.")
         self.g_use_el = QCheckBox("Use electrodes")
         self.g_use_el.setChecked(True)
         self.g_use_el.setToolTip("Connect the graph to the Vin / Vout electrodes of the Electrodes tab.")
@@ -1406,8 +1408,8 @@ class Pics2GraphWidget(QWidget):
             "L: one node per wire. G: nodes = contacts.\n"
             "S (wire tracing only): one node per wire segment between two contacts;\n"
             "each edge has kind = 'wire' (same wire continues), 'junction' (contact\n"
-            "between two wires) or 'electrode'. Without 'Clean network' it also keeps\n"
-            "every wire and the end pieces (tips) beyond the first and last contact.")
+            "between two wires) or 'electrode'. Without 'Clean network' it includes the end\n"
+            "pieces (tips) beyond the first and last contact of each wire.")
         f.addRow("Graph to save", self.g_save_kind)
         btn = QPushButton("Save graph (.graphml)...")
         btn.clicked.connect(self.save_graph)
@@ -1930,7 +1932,8 @@ class Pics2GraphWidget(QWidget):
             kept = set(keep)
             gone = [i for i in range(len(SA.wires)) if i not in kept and i not in SA.removed_wires]
             if gone:
-                # detected, but left out of the graph by the cleaning (dead ends)
+                # detected, but left out of the graph by the cleaning (not on a
+                # Vin-Vout path)
                 dang = SA.wire_label_image(thickness=thick, wires=gone) > 0
                 self.viewer.add_image(dang.astype(np.uint8), name=DANGLING, colormap="gray",
                                       contrast_limits=(0, 2), blending="additive", opacity=0.9)

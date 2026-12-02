@@ -53,7 +53,8 @@ from scipy.ndimage import binary_fill_holes
 from scipy.spatial import cKDTree
 
 # Reuse the loaders and the scikit-image compatibility helpers
-from SkeletonAnalysis import _as_gray_uint8, _load_mask, remove_small_objects
+from SkeletonAnalysis import (_as_gray_uint8, _load_mask, remove_small_objects,
+                              keep_electrode_paths)
 
 try:            # compiled step loop of the tracer (optional, much faster)
     import _trace_numba
@@ -1777,15 +1778,17 @@ class WireAnalysis:
         cache[id(p)] = (p, s)
         return s
 
-    def build_graphs(self, drop_dangling=True):
+    def build_graphs(self, drop_dangling=False):
         """
         Build ``self.L`` (nodes = wires, edges = contacts) and the spatial graph
         ``self.G`` (nodes = contacts, edges = pieces of wire between them).
 
-        With ``drop_dangling`` wires with fewer than two contacts are removed
-        repeatedly (the equivalent of pruning degree-1 nodes in
-        ``SkeletonAnalysis.clean_network``: a wire touching a single other wire
-        cannot carry current). Electrode nodes are always kept.
+        With ``drop_dangling`` (the "clean network" option) only the paths
+        between the Vin and Vout electrodes are kept (``keep_electrode_paths``):
+        in ``L`` the wires on some Vin-Vout path, and in ``G`` and ``S`` the
+        pieces of wire on such a path, so dead ends (also the end pieces of a
+        kept wire beyond the contacts it is connected through) are dropped.
+        Without electrodes nothing is removed.
         """
         self._drop_dangling = drop_dangling
         L = nx.Graph()
@@ -1823,14 +1826,12 @@ class WireAnalysis:
         L.remove_edges_from([(u, v) for u, v in L.edges if isinstance(u, str) and isinstance(v, str)])
         self.L_full = L.copy()
         if drop_dangling:
-            while True:
-                weak = [n for n, d in L.degree() if d < 2 and not isinstance(n, str)]
-                if not weak:
-                    break
-                L.remove_nodes_from(weak)
-            L.remove_nodes_from([n for n, d in L.degree() if d == 0])
+            keep_electrode_paths(L)
         self.L = L
         self.G = self._spatial_graph(L)
+        if drop_dangling:
+            keep_electrode_paths(self.G)
+            keep_electrode_paths(self.S)
         return L
 
     def remove_wires(self, ids, drop_dangling=None):
@@ -1854,7 +1855,7 @@ class WireAnalysis:
 
     def _rebuild(self, drop_dangling):
         if drop_dangling is None:
-            drop_dangling = getattr(self, "_drop_dangling", True)
+            drop_dangling = getattr(self, "_drop_dangling", False)
         self.build_graphs(drop_dangling=drop_dangling)
 
     def wire_at(self, x, y, radius=None):
@@ -1911,7 +1912,7 @@ class WireAnalysis:
                     G.add_edge(a, b, wire=int(wire))
         self.node_coords = np.array(coords, float).reshape(-1, 2)
         self._wire_order = wire_order
-        self.S = self._segment_graph(tips=not getattr(self, "_drop_dangling", True))
+        self.S = self._segment_graph(tips=True)
         return G
 
     def _segment_graph(self, tips=False):
@@ -1936,12 +1937,11 @@ class WireAnalysis:
         a wire going on from a contact with another wire, here each segment
         knows its wire, so both kinds of edges are told apart.
 
-        With ``tips`` (the graph built without cleaning) the network is not
-        filtered at all: the end pieces of every wire, beyond its first and
-        last contact, are segments too (``contact0``/``contact1`` = "tip"),
-        and a wire without contacts is a single isolated segment. Tips shorter
-        than ``end_tolerance`` are left out: they are only the stub of a wire
-        that ends on another one.
+        With ``tips`` (always used by ``build_graphs``; the cleaning then drops
+        them, as they are dead ends) the end pieces of every wire in ``L``, beyond its first and last contact, are segments too
+        (``contact0``/``contact1`` = "tip"), and a wire without contacts is a
+        single isolated segment. Tips shorter than ``end_tolerance`` are left
+        out: they are only the stub of a wire that ends on another one.
         """
         S = nx.Graph()
         at = {}                                  # contact node -> [(segment, wire)]
@@ -2125,7 +2125,7 @@ class WireAnalysis:
         self.measure_wires(pixel_size=getattr(self, "pixel_size", None))
         self._report("Building the graph", 0, f"{len(self.contacts)} contacts", force=True)
         if clean_network is None:
-            clean_network = getattr(self, "_drop_dangling", True)
+            clean_network = getattr(self, "_drop_dangling", False)
         self.build_graphs(drop_dangling=clean_network)
         self._report("Building the graph", 1.0, "done", force=True)
         return self.L
@@ -2158,7 +2158,7 @@ class WireAnalysis:
             min_length=getattr(self, "min_length", 0.0) or 0.0,
             contact_distance=getattr(self, "contact_distance", np.nan),
             end_tolerance=getattr(self, "end_tolerance", np.nan),
-            drop_dangling=bool(getattr(self, "_drop_dangling", True)),
+            drop_dangling=bool(getattr(self, "_drop_dangling", False)),
             pixel_size=getattr(self, "pixel_size", None) or np.nan,
             image=str(self.original_img_path or ""))
         if self.exclude_mask is not None:
@@ -2267,7 +2267,7 @@ class WireAnalysis:
                 delattr(self, a)
 
     # ---------------------------------------------------------------- pipeline
-    def complete_analysis(self, electrodes_path=None, clean_network=True, save_graph_path=None,
+    def complete_analysis(self, electrodes_path=None, clean_network=False, save_graph_path=None,
                           n_orientations=16, seed_threshold=None, low_threshold=None,
                           max_gap=1, join_distance=None, min_length=None,
                           contact_distance=None, end_tolerance=None, extend_ends=True,

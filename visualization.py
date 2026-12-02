@@ -348,8 +348,8 @@ def plot_wires_on_image(WA, xlim=None, ylim=None, save_path=None, dpi=200, ax=No
     node of the graph is really one whole wire.
 
     With ``show_dangling`` the wires that were detected but left out of the
-    graph by the cleaning (fewer than two contacts, so they cannot carry
-    current) are drawn in gray, to tell them apart from wires never detected.
+    graph by the cleaning (not on a Vin-Vout path) are drawn in
+    gray, to tell them apart from wires never detected.
     """
     import numpy as np
     from matplotlib.collections import LineCollection

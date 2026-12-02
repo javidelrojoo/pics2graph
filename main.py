@@ -82,9 +82,11 @@ def parse_args():
                    help="'wires' (default): trace each wire on the grayscale micrograph, "
                         "nodes = whole wires. 'skeleton': original binarize + skeletonize "
                         "pipeline, nodes = wire segments.")
-    p.add_argument("--no-clean", action="store_true",
-                   help="Keep dangling parts: wires with fewer than two contacts (wires), "
-                        "or degree-1/degree-2 nodes (skeleton).")
+    p.add_argument("--clean", action="store_true",
+                   help="With electrodes, keep only the paths that connect Vin with Vout "
+                        "(drop dead ends, also those starting at an electrode, and anything "
+                        "not between the two). Off by default; does nothing without electrodes.")
+    p.add_argument("--no-clean", action="store_true", help=argparse.SUPPRESS)  # old flag, now the default
     p.add_argument("--opening-radius", type=int, default=1,
                    help="Radius of the morphological opening before skeletonizing "
                         "(default 1; use 0 when the wires are 1-2 px wide, e.g. SEM "
@@ -262,7 +264,7 @@ def main():
             SA = WireAnalysis.load_wires(
                 args.load_wires, img_path,
                 electrodes=tuple(electrodes) if electrodes else None,
-                clean_network=False if args.no_clean else None,
+                clean_network=args.clean,
                 pixel_size=pixel_size, progress=progress)
             if verbose:
                 print(f"Graph rebuilt from the wires in {args.load_wires} (not traced again)"
@@ -273,7 +275,7 @@ def main():
             print(f"Wire width: {SA.wire_width:.1f} px.")
         SA.complete_analysis(
             electrodes_path=tuple(electrodes) if electrodes else None,
-            clean_network=not args.no_clean,
+            clean_network=args.clean,
             n_orientations=args.orientations,
             seed_threshold=args.seed_contrast,
             low_threshold=args.min_contrast,
@@ -291,7 +293,7 @@ def main():
         if SA.img is None:
             raise FileNotFoundError(f"Could not read the image: {img_path}")
         SA.complete_analysis(
-            clean_network=not args.no_clean,
+            clean_network=args.clean,
             electrodes_path=tuple(electrodes) if electrodes else None,
             save_graph_path=None,
             plot=False,

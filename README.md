@@ -130,7 +130,7 @@ Main options (`python main.py -h` lists them all):
 | `--output` | Path of the `.graphml` (defaults to next to the image). |
 | `--graph {line,spatial}` | Graph to save: line graph (nodes = wires, default) or spatial graph (nodes = junctions / contacts). |
 | `--save-wires NPZ`, `--load-wires NPZ` | Save the traced wires / rebuild the graph from them on the same `--image` without tracing again, applying `--electrodes` (see *Adding the electrodes after tracing*). |
-| `--no-clean` | Keep dangling parts: wires with fewer than two contacts (`wires`), degree-1 and degree-2 nodes (`skeleton`). |
+| `--clean` | With electrodes, keep only the paths that connect Vin with Vout: wires (`wires`) or segments (`skeleton`) not on any Vin–Vout path are removed, including dead ends that start at an electrode. Off by default; does nothing without electrodes. |
 | `--wire-width`, `--seed-contrast`, `--min-contrast`, `--max-gap`, `--join-distance`, `--contact-distance`, `--orientations`, `--invert`, `--exclude`, `--pixel-size`, `--scale-bar`, `--scale-bar-um`, `--measurements` | Wire tracing parameters (see *Wire tracing*); all have automatic defaults. |
 | `--opening-radius`, `--closing-radius`, `--min-object-size` | Cleaning before skeletonizing (see *Binarization and cleaning parameters*). |
 | `--stitch TILES_DIR` | Stitch the tiles in that folder with Fiji first (with `--method skeleton` it implies `--binarize`). |
@@ -157,7 +157,7 @@ Main options (`python main.py -h` lists them all):
    * *Trim*: near each end (up to max(6 px, 3 × width)), the wire is cut where the image goes dark — a run of ≥ 1.5 px below half of the wire's own contrast. Ends near an electrode, an excluded area or a mosaic margin are left alone.
    * *Extend*: the tracer also stops a few px short of a junction, where the other wire distorts the ridge. Each end that does not touch anything is extended straight ahead, up to 3 × width, only while the image stays at least half as bright as the wire (gaps < 1.5 px allowed); if it reaches another wire, the gap is closed.
 6. **Contacts.** Two wires touch when their center lines come within `contact_distance` (crossings, side contacts) or an end of one is within `end_tolerance` of the other (a wire ending on another). Wires touching an electrode mask get `Vin_i` / `Vout_i` neighbors, named as before, so the downstream code that looks for `"Vin"` / `"Vout"` in the node names keeps working.
-7. **Cleaning.** Wires with fewer than two contacts are removed repeatedly (they cannot carry current), the equivalent of pruning degree-1 nodes in the skeleton method. They are still drawn, in gray, in the *Wires* view and in `plot_wires_on_image`, so a wire left out of the graph can be told apart from one that was not detected.
+7. **Cleaning** (optional, off by default: `--clean` or *Clean network*). With electrodes, only the paths between Vin and Vout are kept: a wire stays only if it lies on some path from a `Vin_i` to a `Vout_i` node, so dead ends (also those starting at an electrode), loops hanging by a single contact and groups not connected to both electrodes are removed. In `G` and `S` the same is done piece by piece, so the ends of a kept wire beyond its contacts are dropped too. Without electrodes nothing is removed. The wires left out are still drawn, in gray, in the *Wires* view and in `plot_wires_on_image`, so a wire left out of the graph can be told apart from one that was not detected.
 
 Each node of `L` stores the wire's centroid (`x`, `y`), `length` and `width` in px (and `length_um`, `width_um` when the scale is known, see *Scale* below), whether it is `truncated`, endpoints (`x0`, `y0`, `x1`, `y1`) and the whole center line as `path` (`"x,y;x,y;..."`, every 3 px); each edge stores the contact position (`x`, `y`). `G` (`--graph spatial`) has the contacts as nodes and the pieces of wire between consecutive contacts as edges.
 
@@ -193,7 +193,7 @@ Wires must be brighter than the background (optical dark field, SEM), otherwise 
 | 350 wires, skeleton | 0–1 % | 2.3–2.5 | 6–7 % | 96–97 % / 65–68 %\* |
 | 350 wires, wire tracing | 70–72 % | 1.10–1.13 | 7–10 % | 92–93 % / 66–72 % |
 
-\* For the skeleton method the contacts are counted after grouping its segments into wires *using the ground truth*, which the method itself cannot do; they are an upper bound. Its low recall in the sparse images comes from the cleaning, which prunes wires touching a single other wire.
+\* For the skeleton method the contacts are counted after grouping its segments into wires *using the ground truth*, which the method itself cannot do; they are an upper bound. Its low recall in the sparse images came from the cleaning used then, which pruned wires touching a single other wire.
 
 ```bash
 python benchmarks/synthetic.py --out bench_data --n-wires 150 350 --seeds 0 1
@@ -214,7 +214,7 @@ Besides `L` (node = whole wire) and `G` (node = contact), wire tracing also buil
 
 Each node carries `wire` (its node id in `L`), `length` (px; `length_um` with the scale), `x`/`y`, `contact0`/`contact1` and `path`; each edge also carries the position `x`/`y` of its junction. At a crossing of wires A and B the four segments form the same clique as in the skeleton's line graph, but only A1–A2 and B1–B2 are `wire` edges; the other four are `junctions`. Contracting the `wire` edges gives back `L` exactly, so a simulation can give the two kinds different conductances (wire resistance vs. memristive junction). The skeleton method cannot build `S`: it does not know which segments belong to the same wire.
 
-With the cleaning (default) `S` holds only the wires kept in `L` and only the pieces between two contacts, like the pruned line graph of the skeleton. Without it (`--no-clean`, or *Clean network* unchecked) nothing is filtered: every traced wire is in `S`, including the end pieces beyond its first and last contact (`contact0`/`contact1` = `"tip"`, degree-1 nodes joined to the rest of their wire by a `wire` edge) and wires with no contact at all (one isolated segment). Only tips shorter than the end tolerance (≈ 1.5 wire widths) are left out, as they are just the stub of a wire ending on another one.
+By default `S` holds every wire of `L`, including the end pieces beyond its first and last contact (`contact0`/`contact1` = `"tip"`, degree-1 nodes joined to the rest of their wire by a `wire` edge) and wires with no contact at all (one isolated segment). Only tips shorter than the end tolerance (≈ 1.5 wire widths) are left out, as they are just the stub of a wire ending on another one. With `--clean` (or *Clean network*) and electrodes, only the segments on a Vin–Vout path are kept, so the tips and dead ends go.
 
 ## Binarization and cleaning parameters
 
@@ -236,7 +236,7 @@ How they were chosen and what to keep in mind:
 * **Dense dark-field networks** (wires 1–2 px wide, bright clumps): the default preset also marks the halo around wires and crossings, merging neighboring wires into blobs, and its opening cuts the network apart. The *dense / thin wires* preset was chosen by visually comparing the skeleton with the image and by the connectivity of the cleaned network; adjust C between −6 (more continuous, more false contacts) and −10 (better separated, more fragmented). Bright clumps of overlapping wires cannot be resolved at this resolution.
 * **Negative C** keeps only pixels clearly brighter than their surroundings.
 * **No opening for thin wires.** The opening (radius 1) removes structures thinner than 3 px: on SEM mosaics downsampled 4× (wires 1–2 px) it erased 85–90 % of the wires, and 25–30 % at 2×.
-* **A closing is needed.** In some regions the SEM shows the wires with bright edges and a darker core; the threshold then breaks them into fragments, and since `clean_network` prunes everything that is not part of a cycle, the graph falls apart (a binarization with 98 % pixel agreement gave 6 nodes instead of ~4000). A closing of radius 1–2 bridges those gaps.
+* **A closing is needed.** In some regions the SEM shows the wires with bright edges and a darker core; the threshold then breaks them into fragments, and the graph falls apart (a binarization with 98 % pixel agreement gave 6 nodes instead of ~4000). A closing of radius 1–2 bridges those gaps.
 * The values were chosen by comparing the resulting **graph** (number of nodes after cleaning) with the graph of a reference segmentation made at full resolution and reduced to the same scale, on tiles from a dark and a bright region: 0.76–0.99 of the reference nodes at 4×, 0.98–1.03 at 2×.
 * **Resolution changes the topology in dense regions.** Compared with the full-resolution reference, the graph at 4× had about the same number of nodes in a sparse region but ~3× more in a dense region with many nearly parallel wires (they touch at low resolution and create spurious junctions); at 2× it was 1.2–1.9×. For quantitative results in dense areas, analyze at the highest resolution you can, e.g. by regions.
 * The graph is very sensitive to these settings: always check the binary layer and the graph visually before trusting the numbers.
@@ -349,7 +349,7 @@ WA.trace()
 WA.join()
 WA.extend_ends()
 WA.find_contacts()
-WA.build_graphs()                         # drop_dangling=False keeps every wire
+WA.build_graphs()                         # drop_dangling=True keeps only the Vin-Vout paths
 WA.save_graph("output.graphml", save_line_graph=True)
 ```
 
@@ -405,11 +405,11 @@ SA.save_graph("output.graphml", save_line_graph=True)
 * **`img_cleaning(hole_size=2, opening_radius=1, min_object_size=0, closing_radius=0)`**: optional closing (bridges small gaps), fills small holes, applies an opening with a disk of `opening_radius` (0 = none) and removes objects of up to `min_object_size` px. The defaults reproduce the original behavior (holes + opening of radius 1).
 * **`skeletonize()`**: reduces structures to 1-pixel width; if there are electrodes, removes them from the skeleton and keeps dilated masks to connect them.
 * **`get_network()`**: converts the skeleton into a graph (`skan` → networkx) and adds `Vin_i` / `Vout_i` nodes where the skeleton touches the electrodes.
-* **`clean_network()`**: iteratively removes isolated nodes, prunes degree-1 nodes, collapses degree-2 nodes and removes edges between electrodes.
+* **`clean_network()`**: with electrodes, keeps only the nodes and edges on some path from a `Vin_i` to a `Vout_i` node (dead ends, loops hanging by one node and parts not connected to both electrodes are removed); without electrodes it does nothing.
 * **`convert_to_line_graph()`**: builds `SA.L`, the line graph of `SA.G`.
 * **`save_graph(path, save_line_graph=True)`**: exports to `.graphml`. When saving the spatial graph `G`, the non-scalar attributes added by skan (pixel path of each branch, image shape) are dropped, since GraphML cannot store them, and each node gets its pixel coordinates as `x` / `y` attributes (electrode nodes: their contact point); the image size is stored as `image_height` / `image_width`.
 * **`plot_graph(save_path=None)`**: quick plot of the graph over the image.
-* **`complete_analysis(clean_network=True, electrodes_path=None, save_graph_path=None, plot=False, save_plot_path=None, verbose=False, opening_radius=1, min_object_size=0, closing_radius=0)`**: runs the whole pipeline.
+* **`complete_analysis(clean_network=False, electrodes_path=None, save_graph_path=None, plot=False, save_plot_path=None, verbose=False, opening_radius=1, min_object_size=0, closing_radius=0)`**: runs the whole pipeline.
 
 ### `WireTracing`
 
@@ -423,9 +423,9 @@ SA.save_graph("output.graphml", save_line_graph=True)
 * **`extend_ends(max_extension=None, min_contrast=0.5, max_trim=None, gap=1.5)`**: trims the ends that overshoot the visible tip of the wire and closes the small gap between a wire's end and the wire it runs into (`n_trimmed`, `n_extended`).
 * **`find_contacts(contact_distance=None, end_tolerance=None)`**: `contacts` (i, j, x, y) and `electrode_contacts`.
 * **`measure_wires(step=2.0, pixel_size=None)`**: `measurements`, one dict per wire with `length`, `width`, `truncated`; `measurement_table(path)` writes them as CSV and `measurement_summary()` gives medians and quartiles. `set_pixel_size(um_per_px)` sets or changes the scale afterwards.
-* **`build_graphs(drop_dangling=True)`**: builds `L` (and `L_full` before cleaning) and `G`.
+* **`build_graphs(drop_dangling=False)`**: builds `L` (and `L_full` before cleaning) and `G`; with `drop_dangling` and electrodes, only the Vin–Vout paths are kept.
 * **`save_graph(path, save_line_graph=True)`**: exports `L` or `G` to `.graphml` (with `x`/`y` on every node).
-* **`complete_analysis(electrodes_path=None, clean_network=True, save_graph_path=None, ...)`**: runs everything.
+* **`complete_analysis(electrodes_path=None, clean_network=False, save_graph_path=None, ...)`**: runs everything.
 * **`apply_electrodes(path1=None, path2=None, clean_network=None)`**: adds or changes the electrodes of an already traced image without tracing again (cuts the wires at the masks and rebuilds contacts, measurements and graphs); with no masks it goes back to the wires as traced.
 * **`save_wires(path)`** / **`WireAnalysis.load_wires(path, img_path=None, img=None, electrodes=None, ...)`**: save the traced wires (`.npz`, with the tracing parameters, the areas to ignore and the wires deleted by hand) and rebuild the analysis from them and the same micrograph, optionally with electrodes.
 * **`remove_wires(ids)`** / **`restore_wires(ids=None)`**: delete wires by hand (false detections) and rebuild the graph; `wire_at(x, y)` gives the wire under a point. Deleted wires are kept in `removed_wires`.

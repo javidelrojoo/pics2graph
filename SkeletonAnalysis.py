@@ -70,6 +70,49 @@ def _graphml_value(v):
     return None                            # arrays, tuples, lists, dtypes...
 
 
+def is_electrode_node(n):
+    """True for the electrode nodes of a graph (``Vin_i`` / ``Vout_i``)."""
+    return isinstance(n, str) and (n.startswith("Vin_") or n.startswith("Vout_"))
+
+
+def keep_electrode_paths(G):
+    """
+    Keep in ``G`` (in place) only the nodes and edges that lie on some path
+    from a Vin node to a Vout node, i.e. the part of the network that can
+    carry current between the electrodes. Everything else is removed: groups
+    not connected to the electrodes, dead-end branches (also those that
+    start at an electrode and lead nowhere) and loops hanging from the rest
+    by a single node.
+
+    A source joined to every ``Vin_i``, a sink joined to every ``Vout_i`` and
+    an edge source-sink are added: an edge lies on a simple Vin-Vout path
+    exactly when it is in the same biconnected component as that edge.
+
+    A graph without electrode nodes is left as it is (the filter only makes
+    sense with electrodes); with only one of the two electrodes, or with no
+    path between them, everything is removed. Returns the number of nodes
+    removed.
+    """
+    vin = [n for n in G.nodes if isinstance(n, str) and n.startswith("Vin_")]
+    vout = [n for n in G.nodes if isinstance(n, str) and n.startswith("Vout_")]
+    if not vin and not vout:
+        return 0
+    s, t = ("__source__",), ("__sink__",)
+    H = nx.Graph()
+    H.add_edges_from(G.edges())
+    H.add_edges_from((s, n) for n in vin)
+    H.add_edges_from((t, n) for n in vout)
+    H.add_edge(s, t)
+    keep = set()
+    for block in nx.biconnected_components(H):
+        if s in block and t in block:
+            keep = block - {s, t}
+            break
+    drop = [n for n in G.nodes if n not in keep]
+    G.remove_nodes_from(drop)
+    return len(drop)
+
+
 def graphml_safe(G):
     """
     Copy of ``G`` keeping only attributes GraphML can store.
@@ -135,7 +178,7 @@ class SkeletonAnalysis:
         closing_radius : radius of an elliptical morphological closing applied
             first (0 = none). Bridges 1-2 px gaps so thin, noisy wires (e.g.
             SEM) stay continuous; otherwise the skeleton breaks into fragments
-            and clean_network prunes most of the network.
+            and few pieces stay connected to the electrodes.
         """
         img = self.img.astype(bool)
         if closing_radius:
@@ -168,7 +211,10 @@ class SkeletonAnalysis:
             electrode_nodes1 = []
             electrode_nodes2 = []
 
-            for node_id, (y, x) in enumerate(self.node_coords):
+            # only nodes of the graph (ends and junctions of the skeleton): an
+            # inner pixel of a branch would become a new node with no wire
+            for node_id in list(self.G.nodes):
+                y, x = self.node_coords[node_id]
                 yi, xi = int(y), int(x)
                 if self.electrode_dil1[yi, xi] and not self.electrode_mask1[yi, xi] and not self.electrode_mask2[yi, xi]:
                     electrode_nodes1.append(node_id)
@@ -194,36 +240,13 @@ class SkeletonAnalysis:
         self.G.remove_edges_from(list(nx.selfloop_edges(self.G)))
 
     def clean_network(self):
-        electrode_nodes = {n for n in self.G.nodes if isinstance(n, str) and
-                           (n.startswith("Vin_") or n.startswith("Vout_"))}
-        changed = True
-        while changed:
-            changed = False
-
-            isolated = [n for n, d in self.G.degree() if d == 0]
-            if isolated:
-                self.G.remove_nodes_from(isolated)
-                changed = True
-
-            deg1_nodes = [n for n, d in self.G.degree() if d == 1 and n not in electrode_nodes]
-            if deg1_nodes:
-                self.G.remove_nodes_from(deg1_nodes)
-                changed = True
-
-            deg2_nodes = [n for n, d in self.G.degree() if d == 2 and n not in electrode_nodes]
-            for n in deg2_nodes:
-                neighbors = list(self.G.neighbors(n))
-                if len(neighbors) == 2:
-                    u, v = neighbors
-                    self.G.add_edge(u, v)
-                self.G.remove_node(n)
-                changed = True
-
-            edges_to_remove = [(u, v) for u, v in self.G.edges()
-                               if isinstance(u, str) and isinstance(v, str)]
-            if edges_to_remove:
-                self.G.remove_edges_from(edges_to_remove)
-                changed = True
+        """
+        Keep only the paths that connect the Vin and Vout electrodes (see
+        ``keep_electrode_paths``): dead ends, loops hanging by one node and
+        groups not connected to both electrodes are removed. Does nothing
+        when the graph has no electrodes.
+        """
+        keep_electrode_paths(self.G)
 
     def convert_to_line_graph(self):
         self.L = nx.line_graph(self.G)
@@ -279,7 +302,7 @@ class SkeletonAnalysis:
             plt.savefig(save_path, bbox_inches='tight', pad_inches=0, dpi=400)
         plt.show()
 
-    def complete_analysis(self, clean_network=True, electrodes_path=None, save_graph_path=None, plot=False, save_plot_path=None, verbose=False,
+    def complete_analysis(self, clean_network=False, electrodes_path=None, save_graph_path=None, plot=False, save_plot_path=None, verbose=False,
                           opening_radius=1, min_object_size=0, closing_radius=0):
         if verbose:
             print("Starting complete analysis...")
